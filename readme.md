@@ -80,10 +80,13 @@ operations skills**. Every published `SKILL.md` is linked below.
   sidecar operations for Monad validators, including onboarding order,
   rootless Docker isolation, mempool IPC wiring, release verification,
   health checks, upgrades, and rollback.
-- [FLOP Devnet](flop/SKILL.md) — FLOP GPU inference miner operations on the
-  public devnet path: genesis, model and decode-policy preflight, sponsorship,
-  vLLM backend and worker, session endpoint behind TLS or a tunnel,
-  calibration, health checks, downtime budget, and safe retirement.
+- [FLOP Testnet](flop/SKILL.md) — FLOP GPU inference miner operations on
+  Testnet: genesis, model and decode-policy preflight, sponsorship, vLLM
+  backend and worker, session endpoint behind TLS or a tunnel, calibration,
+  signer-fence recovery, discovery, paid-session economics, health checks,
+  downtime budget, and safe retirement. Includes an
+  [agent kit](flop/agent-kit/README.md): faucet, paid sessions with independent
+  miners, and model-free Telegram monitoring.
 - [Fuel](fuel/SKILL.md) — Fuel Ignition fuel-core full-node and GraphQL
   operations plus Fuel Sequencer node, validator, sidecar, bridge, upgrade,
   snapshot, and Sway/forc workflows.
@@ -150,7 +153,7 @@ operations skills**. Every published `SKILL.md` is linked below.
 
 1. Select the network skill and read its full `SKILL.md` before acting. Check
    the supported network, environment, and role; for example, the FLOP package
-   covers devnet miners, not validator activation or testnet deployment.
+   covers Testnet miners and agents, not validator activation.
 2. Supply your own private inventory and runbooks. Use the package's example
    inventory and schema where available; never commit production credentials.
 3. Load referenced files and the relevant generic operations skill only when
