@@ -42,7 +42,8 @@ WORKER = E("WORKER_CONTAINER", "")
 LOOP_DIR, LOOP_CONTAINER = E("LOOP_DIR", ""), E("LOOP_CONTAINER", "flop-agent-loop")
 MINER_FLOOR = float(E("MINER_FLOOR", "150"))
 DAILY_HOUR_UTC = int(E("DAILY_HOUR_UTC", "8"))
-CONFIRM = {"endpoint": 2, "gateway": 2, "chain": 2}  # consecutive runs before a flaky check counts
+CONFIRM = {"endpoint": 2, "gateway": 2, "chain": 2, "gateway_check": 4}  # consecutive runs before a flaky check counts
+DRY_RUN = False  # set by --dry-run: no Telegram, no state, and no action on the worker (no reconcile POST)
 # Storage prefixes: twox128("System")+twox128("Account"), twox128("Assets")+twox128("Account");
 # voucher asset id and its blake2_128concat.
 SYS_ACCOUNT = "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
@@ -159,7 +160,7 @@ def worker_status(last_sha=""):
     w = {"running": out.strip() == "true"}
     if not w["running"]:
         return w
-    rc, out, err = sh(DOCKER + ["exec", WORKER, "node", "-e", FENCE_JS, "1" if E("AUTO_RECONCILE") == "1" else "0",
+    rc, out, err = sh(DOCKER + ["exec", WORKER, "node", "-e", FENCE_JS, "1" if E("AUTO_RECONCILE") == "1" and not DRY_RUN else "0",
                                 E("SESSION_PORT", "8645"), last_sha or ""], 420)
     try:
         w["fence"] = json.loads(out.strip().splitlines()[-1])
@@ -187,15 +188,20 @@ def collect(s):
             d["endpoint_ok"] = False
         d["endpoint_detail"] = f"HTTP {st}" if st else body.decode(errors="replace")[:80]
     if MINER and MODEL:
+        # gateway_ok: True = quoted, False = a valid catalogue lists the model but not this miner,
+        # None = the check itself failed (gateway down, bad JSON, model not in the catalogue): that is not "missing".
         st, body = http(GATEWAY_MODELS, timeout=45)
-        d["gateway_ok"], d["gateway_detail"] = False, f"HTTP {st}"
+        d["gateway_ok"], d["gateway_detail"] = None, f"HTTP {st}" if st else body.decode(errors="replace")[:80]
         if st == 200:
             try:
-                for m in json.loads(body)["data"]:
-                    if m.get("id") == MODEL:
-                        srcs = (m.get("x-flop") or {}).get("price_sources") or []
-                        d["gateway_ok"] = any(s.get("miner_address") == MINER for s in srcs)
-                        d["gateway_detail"] = f"{len(srcs)} sources for {MODEL}"
+                models = json.loads(body)["data"]
+                entry = next((m for m in models if m.get("id") == MODEL), None)
+                if entry is None:
+                    d["gateway_detail"] = f"model {MODEL} not in the catalogue ({len(models)} models)"
+                else:
+                    srcs = (entry.get("x-flop") or {}).get("price_sources") or []
+                    d["gateway_ok"] = any(s.get("miner_address") == MINER for s in srcs)
+                    d["gateway_detail"] = f"{len(srcs)} sources for {MODEL}"
             except Exception as e:
                 d["gateway_detail"] = f"parse error {e}"[:80]
     d["worker"] = worker_status((s.get("reconcile") or {}).get("definitiveSha", ""))
@@ -215,8 +221,10 @@ def problems(d, prev_head):
         p["chain"] = f"chain not advancing (block {d['head']}, was {prev_head})"
     if "endpoint_ok" in d and not d["endpoint_ok"]:
         p["endpoint"] = f"public miner endpoint not answering ({d['endpoint_detail']})"
-    if "gateway_ok" in d and not d["gateway_ok"]:
-        p["gateway"] = f"gateway does not quote your miner for {MODEL} ({d['gateway_detail']})"
+    if d.get("gateway_ok") is False:
+        p["gateway"] = f"gateway's catalogue does not quote your miner for {MODEL} ({d['gateway_detail']})"
+    elif "gateway_ok" in d and d["gateway_ok"] is None:
+        p["gateway_check"] = f"gateway quote check unavailable for about an hour ({d['gateway_detail']}); visibility unknown"
     w = d.get("worker")
     if w is not None:
         if not w["running"]:
@@ -258,9 +266,13 @@ def loop_events(offset):
                 out.append(f"✅ {ts} session to {str(e.get('miner'))[:8]}: {e.get('escrow')} FLOP, {e.get('tokens')} tokens")
             else:
                 out.append(f"❌ {ts} session failed: {e.get('code')} {str(e.get('message') or '')[:120]} channel {str(e.get('channel'))[:12]}")
+        elif ev == "faucet-credited":
+            out.append(f"💧 {ts} faucet grant credited on chain: +{e.get('amount')} FLOP")
         elif ev == "faucet":
             if e.get("ok"):
-                out.append(f"💧 {ts} faucet granted")
+                pass  # accepted by the CLI; reported once the grant shows on chain (faucet-credited)
+            elif e.get("uncredited"):
+                out.append(f"⚠️ {ts} faucet: claim accepted but no grant on chain after ~3 h (nonce kept)")
             elif not e.get("retryable"):
                 out.append(f"⚠️ {ts} faucet: non-retryable failure (exit {e.get('exit')})")
         elif ev in ("stop", "start"):
@@ -279,7 +291,7 @@ def daily(d):
     if LOOP_DIR:
         lines.append(f"• loop: {d.get('loop')}; faucet busy retries: {ls.get('faucetBusy', '?')}")
     if MINER:
-        lines.append(f"• miner: {fmt(d['miner_free'], 2)} FLOP free; gateway quote: {'yes' if d.get('gateway_ok') else 'no'}; "
+        lines.append(f"• miner: {fmt(d['miner_free'], 2)} FLOP free; gateway quote: {({True: 'yes', False: 'no', None: 'unknown'})[d.get('gateway_ok')]}; "
                      f"endpoint: {'ok' if d.get('endpoint_ok', True) else 'down'}")
     if w:
         lines.append(f"• mailbox ad: {w.get('endpointAd')}; fenced: {(w.get('fence') or {}).get('fenced')}")
@@ -306,6 +318,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--daily", action="store_true", help="force the daily summary")
     a = ap.parse_args()
+    global DRY_RUN
+    DRY_RUN = a.dry_run
     if not AGENT:
         sys.exit("set AGENT")
     try:

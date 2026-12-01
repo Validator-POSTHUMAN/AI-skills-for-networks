@@ -15,7 +15,9 @@ FLOP Testnet agent kit installer (POSTHUMAN)
   --agent          the agent wallet's SS58 address (the keystore's account)
   --keystore       polkadot JSON keystore of the agent; mode 600, owned by you
   --password-file  its password; mode 600, owned by you
-  --miner          an INDEPENDENT, vetted miner (not your own): SS58,https://endpoint,lowercase-model-slug; repeatable
+  --miner          an INDEPENDENT, vetted miner (not your own): SS58,https://endpoint,lowercase-model-slug[,minEscrow FLOP];
+                   repeatable. minEscrow is that miner's own minimum (default 0.9); with the faucet's first 1 FLOP grant
+                   the loop picks a miner whose minimum fits
   --tg-*           Telegram bot token file, chat id and optional topic id for the model-free watcher
   --dir            install directory (default ~/flop-agent)
   --container      loop container name (default flop-agent-loop)
@@ -32,8 +34,8 @@ USAGE
 # must match the SHA-256 values below, so a changed file fails closed instead of running.
 KIT_REF="${KIT_REF:-main}"
 KIT_BASE="${KIT_BASE:-https://raw.githubusercontent.com/Validator-POSTHUMAN/AI-skills-for-networks/${KIT_REF}/flop/agent-kit}"
-SHA_LOOP="c496ead67776e3582fb6f86e50bfb02ea6c46dac212b4248c7a412ba029c58ca"
-SHA_WATCH="c4a0c625ec63f0530eccba5f609f612f1b670eb4a65320d849699aaf65e6353a"
+SHA_LOOP="de5540a4de1a9cc29054a708526b2e3813b52d84989f788e29daeb493a97729e"
+SHA_WATCH="9af6581dd4300bcb6c13984ab37cb5a53196076ad58a0aa8f4a49c42a3acc025"
 CLI_IMAGE="${CLI_IMAGE:-ghcr.io/flop-labs/flop-core/cli:v0.1.544@sha256:7a805c151317602977852eab4b602d993dfceeadb88dd2aac5c9376b704476d0}"
 
 die() { echo "agent-kit: $*" >&2; exit 1; }
@@ -90,10 +92,17 @@ import json, re, sys
 out = []
 for spec in sys.argv[1:]:
     p = [x.strip() for x in spec.split(",")]
+    if len(p) == 4 and re.fullmatch(r"\d{1,6}(\.\d{1,2})?", p[3]):
+        min_escrow = p.pop()
+    else:
+        min_escrow = None
     if len(p) != 3 or not re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{47,48}", p[0]) \
             or not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?", p[1]) or not re.fullmatch(r"[a-z0-9._/-]+", p[2]):
-        sys.exit(f"bad --miner '{spec}': want SS58,https://endpoint,model (model slug in lowercase, e.g. qwen/qwen3-8b)")
-    out.append({"miner": p[0], "endpoint": p[1].rstrip("/"), "model": p[2]})
+        sys.exit(f"bad --miner '{spec}': want SS58,https://endpoint,model[,minEscrow] (model slug in lowercase, e.g. qwen/qwen3-8b)")
+    m = {"miner": p[0], "endpoint": p[1].rstrip("/"), "model": p[2]}
+    if min_escrow is not None:
+        m["minEscrow"] = min_escrow
+    out.append(m)
 print(json.dumps(out))
 PY
   ) || die "invalid --miner"

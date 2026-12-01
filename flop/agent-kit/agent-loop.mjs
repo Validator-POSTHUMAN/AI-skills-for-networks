@@ -4,32 +4,40 @@
 //          Every claim carries an explicit nonce saved to state.json before the claim is sent; a failed claim is
 //          retried with the nonce the CLI names in its reply (same nonce while the claim may be in flight, nonce+1
 //          when the faucet says it never reached it), so it can never be paid twice. A claim with no answer at all is
-//          retried with the same nonce; after 6 such silent attempts in a row it counts as a failure.
+//          retried with the same nonce; after 6 such silent attempts in a row it counts as a failure. A claim the CLI
+//          accepts keeps its nonce until the grant shows on chain (event faucet-credited); until then only that nonce
+//          is reconciled.
 //          Busy/queue-full answers (FLOP #2209/#2294) are retried every 2 h and do not stop the loop.
 //  INDEP:  once per 24 h one paid session to an INDEPENDENT miner from the list below, spending the agent's free
-//          balance above INDEP_RESERVE (max INDEP_MAX). The escrow is minted to the agent as Testnet Agent Vouchers.
+//          balance minus a 0.05 FLOP fee reserve (max INDEP_MAX), with the next listed miner whose own minimum escrow
+//          fits, so the faucet's first 1 FLOP grant is enough. The escrow is minted to the agent as Testnet Agent Vouchers.
 //          On failure the next miner in the list is tried after 30 min.
 // Stops on: /state/loop/STOP, 3 failed sessions in a row, 8 failed sessions total, 8 non-retryable faucet failures.
 // Password: read-only mounted file /in/pass -> child process env only; scrubbed from all output.
 // Events: one JSON line each in /state/loop/sessions.jsonl; timers in /state/loop/state.json (survive restarts).
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { spawn } from "node:child_process";
 
 // Configuration: /in/config.json (mounted read-only), written by install.sh or by hand:
-//   { "agent": "<agent SS58>", "independentMiners": [ { "miner": "<SS58>", "endpoint": "https://…", "model": "qwen/qwen3-8b" } ] }
+//   { "agent": "<agent SS58>", "independentMiners": [ { "miner": "<SS58>", "endpoint": "https://…", "model": "qwen/qwen3-8b",
+//     "minEscrow": "0.9" } ] }   (minEscrow: the miner's own minimum in FLOP, optional, default 0.9)
 // Independent miners only (NOT your own: paying yourself earns nothing and costs the miner ~2.6 FLOP in fees).
 // Vet each one first: active, calibrated, mostly PAID channels in the explorer.
 const CFG = JSON.parse(readFileSync("/in/config.json", "utf8"));
 const AGENT = String(CFG.agent ?? "");
 const INDEP = (CFG.independentMiners ?? []).filter((m) =>
-  /^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(m.miner ?? "") && /^https:\/\/[^\s/]+/.test(m.endpoint ?? "") && /^[a-z0-9._/-]+$/.test(m.model ?? ""));
+  /^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(m.miner ?? "") && /^https:\/\/[^\s/]+/.test(m.endpoint ?? "") && /^[a-z0-9._/-]+$/.test(m.model ?? "")
+  && (m.minEscrow === undefined || /^\d{1,6}(\.\d{1,2})?$/.test(String(m.minEscrow))));
 if (!/^[1-9A-HJ-NP-Za-km-z]{47,48}$/.test(AGENT) || INDEP.length === 0 || INDEP.length !== (CFG.independentMiners ?? []).length) {
   console.error("config.json: need a valid agent address and at least one valid independent miner {miner, endpoint (https), model}"); process.exit(2);
 }
 const RPC_WS = "wss://testnet.flop.network", RPC_HTTP = "https://testnet.flop.network";
 const FLOP = 10n ** 18n, CENTI = 10n ** 16n;
 const DAY = 24 * 60 * 60 * 1000, MIN = 60 * 1000;
-const INDEP_EVERY = DAY + 10 * MIN, INDEP_RESERVE = FLOP / 2n, INDEP_MIN = FLOP, INDEP_MAX = 99n * FLOP / 10n; // spend free-0.5, between 1 and 9.9
+// Spend the free balance minus a fee reserve (a session costs the agent ~0.02 FLOP in fees), at most INDEP_MAX, and only
+// with a miner whose own minimum escrow fits: the Testnet faucet's first grant is 1 FLOP, so 1 FLOP must be enough.
+const INDEP_EVERY = DAY + 10 * MIN, FEE_RESERVE = 5n * CENTI, DEFAULT_MIN_ESCROW = 90n * CENTI, INDEP_MAX = 99n * FLOP / 10n;
+const minEscrowOf = (m) => { const [w, f = ""] = String(m.minEscrow ?? "0.9").split("."); return BigInt(w) * FLOP + BigInt(f.padEnd(2, "0")) * CENTI; };
 const FAUCET_EVERY = DAY + 10 * MIN, FAUCET_BELOW = 5n * FLOP;
 const MAX_CONSEC_FAIL = 3, MAX_TOTAL_FAIL = 8, MAX_FAUCET_FAILS = 8;
 const SESSION_TIMEOUT = 30 * MIN, FAIL_WAIT = 30 * MIN, TICK = 5 * MIN;
@@ -49,8 +57,13 @@ const sleep = async (ms) => { // returns early when the STOP file appears, so a 
   for (const end = Date.now() + ms; Date.now() < end && !existsSync(STOP);) await new Promise((r) => setTimeout(r, Math.min(15000, end - Date.now())));
 };
 const record = (o) => appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), ...o }, (k, v) => typeof v === "string" ? scrub(v) : v) + "\n");
-const load = () => { try { return JSON.parse(readFileSync(ST, "utf8")); } catch { return { lastIndep: 0, indepIdx: 0, lastFaucet: 0, faucetNonce: null, faucetFails: 0, n: 0 }; } };
-const save = (s) => writeFileSync(ST, JSON.stringify(s));
+const FRESH = { lastIndep: 0, indepIdx: 0, lastFaucet: 0, faucetNonce: null, faucetFails: 0, n: 0 };
+const load = () => { // a damaged state file stops the loop: silently starting fresh could re-claim with a new nonce
+  if (!existsSync(ST)) return { ...FRESH };
+  try { return JSON.parse(readFileSync(ST, "utf8")); }
+  catch (e) { say(`state.json is unreadable (${e.message}); stopping, fix or move it by hand`); record({ event: "stop", reason: "state-corrupt" }); process.exit(2); }
+};
+const save = (s) => { writeFileSync(ST + ".tmp", JSON.stringify(s)); renameSync(ST + ".tmp", ST); }; // atomic replace
 const fmt = (b) => b === null ? "?" : (Number(b) / 1e18).toFixed(6);
 const flopStr = (b) => { const c = b / CENTI; return `${c / 100n}.${String(c % 100n).padStart(2, "0")}`; };
 
@@ -100,7 +113,7 @@ async function session(leg, m, escrow, prompt, maxTokens) {
   return ok;
 }
 
-async function faucet(s) {
+async function faucet(s, balance) {
   // Always pass an explicit nonce, persisted BEFORE the claim: without --nonce the CLI picks Date.now(), so a claim
   // that timed out or crashed without output would be followed by a second claim with a different nonce.
   const fresh = !s.faucetNonce;
@@ -114,7 +127,10 @@ async function faucet(s) {
   // The CLI names the nonce to use next in its message (same nonce while a claim may be in flight;
   // nonce+1 when the faucet says the attempt never reached it, e.g. "claim queue is full ... nothing was paid").
   const hinted = String(j.message ?? "").match(/--nonce (\d+)/)?.[1];
-  s.faucetNonce = ok ? null : (hinted ?? j.nonce ?? j.claim?.nonce ?? s.faucetNonce);
+  // A claim the CLI reports as done keeps its nonce until the grant is seen on chain (free balance above the balance
+  // before the claim); until then the same nonce is reconciled, never replaced.
+  if (ok) s.faucetCredit = { nonce: s.faucetNonce, before: String(balance), at: Date.now(), checks: (s.faucetCredit?.checks ?? 0) };
+  else s.faucetNonce = hinted ?? j.nonce ?? j.claim?.nonce ?? s.faucetNonce;
   const silent = !ok && Object.keys(j).length === 0; // no answer (timeout/crash): the outcome is unknown, retry the same nonce
   s.faucetSilent = silent ? (s.faucetSilent ?? 0) + 1 : 0;
   if (silent && s.faucetSilent < 6) j.retryable = true; // a lasting cause (bad password, old CLI) must not retry silently forever
@@ -124,7 +140,7 @@ async function faucet(s) {
   s.faucetFails = ok ? 0 : (j.retryable ? (s.faucetFails ?? 0) : (s.faucetFails ?? 0) + 1);
   s.faucetBusy = ok ? 0 : (j.retryable ? (s.faucetBusy ?? 0) + 1 : (s.faucetBusy ?? 0));
   save(s);
-  record({ event: "faucet", ok, exit: r.code, retryable: !!j.retryable, faucetBusy: s.faucetBusy, faucetFails: s.faucetFails, result: JSON.stringify(j).slice(0, 600) });
+  record({ event: "faucet", ok, accepted: ok, exit: r.code, retryable: !!j.retryable, faucetBusy: s.faucetBusy, faucetFails: s.faucetFails, result: JSON.stringify(j).slice(0, 600) });
 }
 
 let consec = 0, failed = 0;
@@ -139,15 +155,32 @@ while (true) {
   const a = await free(AGENT);
   if (a === null) { say("balance read failed"); await sleep(10 * MIN); continue; }
 
-  // 1. faucet
+  // 1. faucet: first confirm an accepted claim on chain, then claim again only when due
+  if (s.faucetCredit) {
+    const before = BigInt(s.faucetCredit.before);
+    if (a > before) {
+      record({ event: "faucet-credited", nonce: s.faucetCredit.nonce, amount: fmt(a - before), agentFree: fmt(a) });
+      s.faucetNonce = null; s.faucetCredit = null; s.faucetRetryAt = now + FAUCET_EVERY; save(s);
+    } else if (now - s.faucetCredit.at > 30 * MIN) {
+      s.faucetCredit.checks++;
+      if (s.faucetCredit.checks > 6) { // accepted but never credited: report and keep the nonce (never re-claim with a new one)
+        record({ event: "faucet", ok: false, retryable: false, uncredited: true, nonce: s.faucetCredit.nonce, result: "claim accepted but no grant seen on chain after ~3 h" });
+        s.faucetFails = (s.faucetFails ?? 0) + 1; s.faucetCredit.at = now; s.faucetCredit.checks = 0; save(s);
+      } else { save(s); await faucet(s, before); await sleep(5 * MIN); continue; } // reconcile the same nonce
+    }
+  }
   const faucetDue = s.faucetRetryAt ?? (s.faucetNonce ? 0 : s.lastFaucet + FAUCET_EVERY);
-  if (a < FAUCET_BELOW && now >= faucetDue) { await faucet(s); await sleep(5 * MIN); continue; }
+  if (!s.faucetCredit && a < FAUCET_BELOW && now >= faucetDue) { await faucet(s, a); await sleep(5 * MIN); continue; }
 
   // 2. independent leg (vouchers)
-  if (now - s.lastIndep >= INDEP_EVERY && a - INDEP_RESERVE >= INDEP_MIN) {
+  let spend = a - FEE_RESERVE; if (spend > INDEP_MAX) spend = INDEP_MAX;
+  spend = spend / CENTI * CENTI; // whole cents, as passed to --max-flop
+  // the next miner in rotation whose own minimum fits the spend
+  const pick = [...INDEP.keys()].map((k) => (s.indepIdx + k) % INDEP.length).find((k) => minEscrowOf(INDEP[k]) <= spend);
+  if (now - s.lastIndep >= INDEP_EVERY && spend > 0n && pick !== undefined) {
     if (!(await chainMoving())) { say("chain not progressing"); await sleep(10 * MIN); continue; }
-    let spend = a - INDEP_RESERVE; if (spend > INDEP_MAX) spend = INDEP_MAX;
-    const m = INDEP[s.indepIdx % INDEP.length];
+    if (pick !== s.indepIdx % INDEP.length) { s.indepIdx = pick; save(s); }
+    const m = INDEP[pick];
     const ok = await session("indep", m, flopStr(spend), LONG_PROMPTS[s.n % LONG_PROMPTS.length], 512);
     const s2 = load(); s2.n++;
     if (ok) { s2.lastIndep = Date.now(); consec = 0; } else { s2.indepIdx++; consec++; failed++; } // on failure try the next miner next time
