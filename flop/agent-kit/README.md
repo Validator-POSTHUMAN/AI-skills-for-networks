@@ -3,7 +3,7 @@
 Keeps a FLOP Testnet **agent wallet** busy with no manual work and no LLM tokens:
 
 - **Faucet:** claims the Testnet agent faucet when the wallet runs low, with safe nonce handling.
-- **Paid sessions:** once a day, runs one paid session with an **independent** miner. The escrow is minted to the agent as Testnet Agent Vouchers.
+- **Paid sessions:** once a day, runs one paid session with an **independent** miner, spending the free balance minus a 0.05 FLOP fee reserve. It picks the next listed miner whose own minimum escrow fits, so the faucet's first 1 FLOP grant is enough to start. The escrow is minted to the agent as Testnet Agent Vouchers.
 - **Watcher:** posts to Telegram only when something changes, plus one daily summary.
 
 Everything here is plain code: Node.js inside the official FLOP CLI image, and Python 3 with the standard library only. No AI model runs anywhere in the kit.
@@ -49,6 +49,7 @@ It never reads, prints or copies the keystore or the password; it only mounts th
   - most of its recent channels are PAID (`https://testnet.flopscan.io/api/compute-channels/<id>`);
   - its minimum escrow is covered (often 0.9–3.5 FLOP).
 - **Use the exact lowercase model slug** the miner advertises, for example `qwen/qwen3-8b`.
+- **Give each miner's own minimum escrow** as a fourth field when it is above 0.9 FLOP: `--miner 'SS58,https://endpoint,qwen/qwen3-8b,3.5'`. Include at least one miner with a minimum of 0.9 FLOP or less, so the first 1 FLOP grant can be spent (repeat grants need the previous one spent).
 - **List 2–3 miners.** On a failure, the loop tries the next one 30 minutes later.
 
 ## Operating
@@ -64,6 +65,8 @@ It never reads, prints or copies the keystore or the password; it only mounts th
 - **Faucet, as of 2026-12:**
   - Answers such as "Faucet busy" and "claim queue is full" are common (flop-labs/network#2209, #2294). The loop retries every 2 hours without stopping.
   - Every claim carries an explicit nonce that the loop stores before sending it (without `--nonce` the CLI would pick a new one each time).
+  - A claim the CLI accepts is counted only when the grant shows on chain (event `faucet-credited`); until then only that nonce is reconciled.
+  - State is written atomically; an unreadable `state.json` stops the loop instead of starting fresh.
   - It always uses the nonce the CLI names in its reply: the same one while the claim may still be in flight, the next one when the faucet says the attempt never reached it. So a claim is never paid twice.
 - **Public RPC:** it can take 10–15 s per call. The loop passes `--rpc-timeout 60000` to the CLI, because the 10 s default fails.
 
