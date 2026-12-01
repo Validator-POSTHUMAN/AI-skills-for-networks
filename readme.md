@@ -83,8 +83,8 @@ operations skills**. Every published `SKILL.md` is linked below.
 - [FLOP Testnet](flop/SKILL.md) — FLOP GPU inference miner operations on
   Testnet: genesis, model and decode-policy preflight, sponsorship, vLLM
   backend and worker, session endpoint behind TLS or a tunnel, calibration,
-  signer-fence recovery, discovery, paid-session economics, health checks,
-  downtime budget, and safe retirement. Includes an
+  signer-fence recovery, discovery and directory listing, paid-session
+  economics, health checks, downtime budget, and safe retirement. Includes an
   [agent kit](flop/agent-kit/README.md): faucet, paid sessions with independent
   miners, and model-free Telegram monitoring.
 - [Fuel](fuel/SKILL.md) — Fuel Ignition fuel-core full-node and GraphQL

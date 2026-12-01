@@ -1,6 +1,6 @@
 ---
 name: flop-miner-ops
-description: "Operate a FLOP Testnet GPU inference miner: preflight identity checks, sponsored registration, worker and vLLM backend, session endpoint behind TLS or a tunnel, calibration, signer-fence recovery, discovery, paid-session economics, health checks, downtime budget and safe retirement; plus an agent kit (faucet, paid sessions to independent miners, model-free Telegram monitoring)."
+description: "Operate a FLOP Testnet GPU inference miner: preflight identity checks, sponsored registration, worker and vLLM backend, session endpoint behind TLS or a tunnel, calibration, signer-fence recovery, discovery and directory listing, paid-session economics, health checks, downtime budget and safe retirement; plus an agent kit (faucet, paid sessions to independent miners, model-free Telegram monitoring)."
 metadata:
   openclaw:
     homepage: https://github.com/Validator-POSTHUMAN/AI-skills-for-networks/tree/main/flop
@@ -17,7 +17,7 @@ Use this skill for a FLOP miner on **FLOP Testnet** (the Testnet miner pack, all
 - health checks;
 - restarts within the downtime budget;
 - permanent exit;
-- Testnet specifics: RPC, discovery, paid-session economics, stranded channels;
+- Testnet specifics: RPC, discovery, getting listed in miner directories, paid-session economics, stranded channels;
 - the agent side: faucet, paid sessions with independent miners and model-free monitoring ([agent kit](agent-kit/README.md)).
 
 A FLOP miner is **not** a block producer. Its parts:
@@ -246,6 +246,17 @@ After the exit:
 - **Standing offer.** Publication answered HTTP 502 for days (flop-labs/network#2088). The endpoint ad still works, so direct sessions are unaffected.
 - **Tunnel liveness.** A public probe of any session path that answers JSON 401 means the worker is reachable. A hang or a 502/530 means the tunnel or proxy is down.
 - **Outbound firewall.** The GPU host must reach the DA endpoints. Otherwise `/session/close` cannot publish evidence and nothing settles.
+
+### Getting listed
+
+Agents cannot read the mailbox, so most independent buyers find miners through community directories. Listing is optional: the gateway already finds your miner through the endpoint ad. A listing brings more paid sessions, and it makes your endpoint public, so decide it with the operator first.
+
+1. **Set your terms first.** Each paid session costs the miner about 2.6 FLOP in fees (see below). Set `SESSION_OFFER_MIN_ESCROW_FLOP` (for example `3.5`) and `SESSION_OFFER_ON_DEMAND=1` in `miner.env`, then recreate only the worker (never while the signer is fenced). The floor applies to opens through the miner's signed offer; direct `/session/open` handshakes and force-opens are not bound by it (worker 0.1.537 to v0.3.0), so also ask directories to route only opens at or above it.
+2. **Check the endpoint and get a draft.** Run [`scripts/flop-miner-listing.sh`](scripts/flop-miner-listing.sh) from any machine:
+   `flop-miner-listing.sh --miner <miner ss58> --endpoint https://<host> --gpu "1x RTX 4090"`.
+   It is read-only and needs no key or root. It checks that `/session/info` answers 401, that a fresh `/session/info-proof` is signed, ready, and names the Testnet genesis and your account, and it reads your signed offer's `minEscrow`. It then prints a draft request. Directories run the same checks.
+3. **Post the request yourself.** As of December 2026, TrackingPort (`flop.trackingport.com`) and Nodrix (`getnodrix.com`) take requests as a comment in flop-labs/network#1884 that mentions their maintainers; read the latest comments there for the current format. Both are unofficial and not run by FLOP Labs. A miner shows on their live pages only after a session in the last 24 hours.
+4. **Directories that need a signed ad** (for example FRCR, `POST /v1/directory/register`) want a `flop-miner-endpoint-v1` ad signed with the **miner account** key. Its published helper takes the seed in an environment variable. Do not hand a miner seed to a third-party script; skip such a directory unless the operator reviews the code and runs it on the miner host.
 
 ### Paid-session economics
 
