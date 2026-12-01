@@ -19,21 +19,24 @@
 # run gives the whole picture.
 #
 # Usage (as root, because miner.env and the Docker socket are root-only):
-#   sudo flop-miner-healthcheck.sh --address <miner ss58> --genesis <0x…> [--dir /opt/flop-miner] [--json]
+#   sudo flop-miner-healthcheck.sh --address <miner ss58> --genesis <0x…> [--dir /opt/flop-miner] [--rpc <url>] [--json]
+#   --rpc overrides FLOP_RPC from miner.env, e.g. when miner.env names a Docker alias the host cannot resolve.
 # Exit: 0 ok (warnings possible), 1 a check failed, 2 usage or precondition error, 3 genesis not confirmed.
 set -euo pipefail
 
 DIR=/opt/flop-miner
 ADDRESS=""
 GENESIS=""
+RPC_OVERRIDE=""
 JSON=0
 
-usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="${2:-}"; shift 2 || usage ;;
     --address) ADDRESS="${2:-}"; shift 2 || usage ;;
     --genesis) GENESIS="${2:-}"; shift 2 || usage ;;
+    --rpc) RPC_OVERRIDE="${2:-}"; shift 2 || usage ;;
     --json) JSON=1; shift ;;
     -h|--help) usage ;;
     *) echo "unknown option: $1" >&2; usage ;;
@@ -47,9 +50,10 @@ for t in docker jq curl; do command -v "$t" >/dev/null || { echo "missing $t" >&
 
 envget() { sed -n "s/^$1=//p" "$DIR/miner.env" | tail -1 | sed -e "s/^'//" -e "s/'\$//"; }
 CLI="$(envget FLOP_CLI)"
-RPC="$(envget FLOP_RPC)"; RPC="${RPC:-wss://rpc.devnet.flop.network}"
+# FLOP_RPC may be a comma-separated list (flop-labs/network#2134); the CLI takes one URL, so use the first.
+RPC="${RPC_OVERRIDE:-$(envget FLOP_RPC)}"; RPC="${RPC%%,*}"; RPC="${RPC:-wss://testnet.flop.network}"
 HOST="$(envget SESSION_PUBLIC_HOST)"
-NET="$(envget FLOP_NETWORK)"; NET="${NET:-devnet}"
+NET="$(envget FLOP_NETWORK)"; NET="${NET:-testnet}"
 
 results="$(mktemp)"; trap 'rm -f "$results"' EXIT
 failed=0
@@ -60,8 +64,12 @@ check() { # id status detail
 }
 # IPv4 first: on hosts without global IPv6, Node tries the RPC's AAAA record first and the
 # WebSocket times out (flop-labs/network#533).
-# The devnet RPC sometimes answers slower than the CLI's 10 s connect timeout, so try twice.
-cli1() { timeout 90 docker run --rm --network host -e NODE_OPTIONS=--dns-result-order=ipv4first "$CLI" --network "$NET" --rpc "$RPC" "$@" </dev/null 2>/dev/null; }
+# The public RPC can answer slower than the CLI's 10 s connect timeout (10-15 s seen on Testnet), so allow 60 s and try twice.
+# The CLI refuses `--network testnet` together with an RPC it recognises as local (own node), so pass the
+# network name only for FLOP's public RPC; the genesis check below still pins the chain.
+# --rpc-timeout needs a CLI that has it (v0.1.544 does); with an older pinned CLI every chain read fails: update FLOP_CLI.
+NETARG=(); case "$RPC" in *.flop.network*) NETARG=(--network "$NET") ;; esac
+cli1() { timeout 90 docker run --rm --network host -e NODE_OPTIONS=--dns-result-order=ipv4first "$CLI" ${NETARG[@]+"${NETARG[@]}"} --rpc "$RPC" --rpc-timeout 60000 "$@" </dev/null 2>/dev/null; }
 cli() { local out; out="$(cli1 "$@" || true)"; [ -n "$out" ] || out="$(cli1 "$@" || true)"; printf '%s' "$out"; }
 
 # 1. The CLI must be digest-pinned, or every chain read below is unauthenticated code.
