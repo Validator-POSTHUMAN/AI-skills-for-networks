@@ -266,7 +266,7 @@ Measured on Testnet in December 2026, worker 0.1.544:
   - Each `computeChannel.registerSessionEvidence` costs `1.3057 × transactionPayment.nextFeeMultiplier` FLOP. This is almost all weight fee.
   - A session registers once for the session record and once per turn: two registrations for a 1-turn session.
   - Open, TOPLOC and settle add about 0.25 FLOP.
-  - The multiplier moved between about 3 and 23 within a day, so a 1-turn session cost the miner 9–60 FLOP. At multiplier 1 it costs about 2.9.
+  - The multiplier moved between about 3 and 23 within a day, so a 1-turn session cost the miner about 8–60 FLOP. At multiplier 1 it costs about 2.9.
 - **Pay is 85 % of the escrow.** Settlement pays the miner `0.85 × escrow` whatever the token count (0.0085 for 0.01, 2.975 for 3.5; flop-labs/network#2012).
   - Break-even escrow for one turn is `(2.61 × multiplier + 0.25) / 0.85`: about 11 FLOP at multiplier 3.5 and 71 at 23.
 - **A fixed floor drains the miner.**

@@ -36,7 +36,7 @@ never logged. The gate acts only on these endpoints:
 
 | Request | Gate decision |
 |---|---|
-| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`). Turn budget = `floor((0.85 × escrow − overhead) / (1.3057 × pricing multiplier)) − 1`, capped at `maxTurns`. Answers **402** with `minEscrowFlop` when the budget is below one turn, or when free balance − fees still owed by admitted sessions − this session's fees < `GATE_RESERVE`. |
+| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`, `sla.maxDuration`). Turn budget = `floor((0.85 × escrow − overhead) / (1.3057 × pricing multiplier)) − 1`, capped at `maxTurns` and at what the fee reserve can still carry. Answers **402** with `minEscrowFlop` when the escrow pays for less than one turn, and **503** (retry later) when the reserve cannot carry one more turn after the fees still owed by admitted sessions. |
 | `POST /session/turn` | **402** once the channel has used its turn budget. |
 | `POST /session/offer` | **503** while the dynamic floor is above the static offer floor, or the reserve is short. |
 | `POST /session/close` | Passed; the session stops counting against the reserve. |
@@ -44,7 +44,9 @@ never logged. The gate acts only on these endpoints:
 - **Pricing multiplier** = `max(current × GATE_MARGIN, highest multiplier of the last GATE_PEAK_BLOCKS blocks)`.
   - It is read at the best head on every block.
   - Fees are charged when the registration is included, up to `sla.maxDuration` after the open, so the gate prices with the recent peak rather than the current value.
-- **State.** Admitted sessions are kept in `state/sessions.json`, so a restart keeps the owed-fee reserve.
+- **Bookkeeping.** A session or turn is counted the moment it is admitted, and uncounted if the worker does not accept it. Concurrent opens therefore see each other's owed fees. A repeated open of an admitted channel keeps its budget.
+- **State.** Admitted sessions are kept in `state/sessions.json` until they close, or until `sla.maxDuration` plus 5 minutes has passed, so a restart keeps the owed-fee reserve. On start the gate also backfills the peak window from the chain, sampling every 50 blocks.
+- **Fail-open.** The gate listens before it connects to the RPC. While it has no fresh chain view (no RPC, no new head for `GATE_STALE_MS`, or a channel read slower than `GATE_CHAIN_TIMEOUT_MS`), it passes requests, so an RPC outage never takes the miner offline. The worker cannot settle without an RPC anyway.
 
 **Consequences of refusing.**
 - A refused open is not slashed. It raises the reputational counter `failedOfferOpens` (signed offers that time out) or `failedAcks` (force-opens left unacknowledged).
@@ -66,7 +68,10 @@ never logged. The gate acts only on these endpoints:
 | `GATE_FEE_UNIT` | `1.3057` | FLOP per registration at multiplier 1; re-measure after runtime upgrades |
 | `GATE_PAYOUT` | `0.85` | miner share of the escrow at settlement |
 | `GATE_OVERHEAD` | `0.25` | other per-session fees (open, TOPLOC, settle) |
-| `GATE_SESSION_TTL_MS` | `1500000` | forget an admitted session after this long |
+| `GATE_STALE_MS` | `60000` | no new head for this long → treated as no chain view |
+| `GATE_CHAIN_TIMEOUT_MS` | `3000` | channel read timeout on `/session/open` |
+| `GATE_TTL_GRACE_MS` | `300000` | an admitted session is kept this long after its `sla.maxDuration` |
+| `GATE_MAX_BODY` | `8388608` | larger request bodies are passed through unparsed |
 | `GATE_PORT` / `GATE_STATE` | `8645` / `/state/sessions.json` | listen port and state file |
 
 ## Install (Docker Compose miner)
@@ -76,7 +81,7 @@ never logged. The gate acts only on these endpoints:
 2. **Check the gate can reach your RPC node from Docker.** For example, a node reachable as a Docker network alias.
    - Note: from a network where the node is not reachable, `@polkadot/api` just reconnects forever (`1006 Abnormal Closure`).
    - The node must allow the gate's Host header (`--rpc-cors all` when reached by alias).
-3. **Describe your setup.** Fill in the variables at the top of [`install-gate.sh`](install-gate.sh), then run it as root without arguments.
+3. **Describe your setup.** Fill in the variables at the top of [`install-gate.sh`](install-gate.sh), then run it as root without arguments. The override file must exist and be the last file in `COMPOSE_FILES`; it may hold just `services:`.
    - This is a dry run: it checks the signer fence and the worker's current port binding and prints the plan.
 4. **Apply.** `sudo bash install-gate.sh --apply`. It then:
    - backs up your env file and compose override;
@@ -88,7 +93,11 @@ never logged. The gate acts only on these endpoints:
    Sessions in flight during the worker recreate are dropped.
 5. **Watch it in `observe` mode for a while.** Run:
    `docker logs -f flop-escrow-gate | grep -E 'would_refuse|"pass"|status'`
-   Then switch to enforce: recreate the container with `-e GATE_MODE=enforce`, or edit the value in the script and re-run it.
+6. **Switch to enforce.** Do not re-run the installer: it refuses when the gate already exists. Instead, recreate only the gate container with the same settings and `GATE_MODE=enforce`:
+   - `docker inspect flop-escrow-gate --format '{{json .Config.Env}}'` shows the settings to keep;
+   - `docker rm -f flop-escrow-gate`;
+   - then run the `docker create …` line from `install-gate.sh` step 2 with `-e GATE_MODE=enforce`, `docker network connect` if you use two networks, and `docker start flop-escrow-gate`.
+   The endpoint is down for the few seconds between `rm` and `start`.
 
 Your local tools that reach the worker with `docker exec … 127.0.0.1:8645` are unaffected, because that is the container's own port.
 
@@ -116,4 +125,5 @@ The tunnel needs no change; it targets the same port.
 - The fee constants are measurements, not protocol constants. Re-measure `GATE_FEE_UNIT` after a runtime upgrade:
   `payment.queryFeeDetails` on one of your `registerSessionEvidence` extrinsics, divided by the multiplier at its parent block.
 - The turn budget is tracked by the gate. Turns that reach the worker without the gate (for example, another proxy) are not counted.
+- While there is no fresh chain view the gate fails open and passes everything (see Fail-open).
 - The gate does not know the escrow before `/session/open`. A force-open that the gate refuses still cost the agent its open fee, and it raises your `failedAcks` counter.
