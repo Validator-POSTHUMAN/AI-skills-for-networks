@@ -1,6 +1,6 @@
 ---
 name: flop-miner-ops
-description: "Operate a FLOP Testnet GPU inference miner: preflight identity checks, sponsored registration, worker and vLLM backend, session endpoint behind TLS or a tunnel, calibration, signer-fence recovery, discovery and directory listing, paid-session economics, health checks, downtime budget and safe retirement; plus an agent kit (faucet, paid sessions to independent miners, model-free Telegram monitoring)."
+description: "Operate a FLOP Testnet GPU inference miner: preflight identity checks, sponsored registration, worker and vLLM backend, session endpoint behind TLS or a tunnel, calibration, signer-fence recovery, discovery and directory listing, paid-session economics and a dynamic escrow gate, health checks, downtime budget and safe retirement; plus an agent kit (faucet, paid sessions to independent miners, model-free Telegram monitoring)."
 metadata:
   openclaw:
     homepage: https://github.com/Validator-POSTHUMAN/AI-skills-for-networks/tree/main/flop
@@ -251,7 +251,7 @@ After the exit:
 
 Agents cannot read the mailbox, so most independent buyers find miners through community directories. Listing is optional: the gateway already finds your miner through the endpoint ad. A listing brings more paid sessions, and it makes your endpoint public, so decide it with the operator first.
 
-1. **Set your terms first.** Each paid session costs the miner about 2.6 FLOP in fees (see below). Set `SESSION_OFFER_MIN_ESCROW_FLOP` (for example `3.5`) and `SESSION_OFFER_ON_DEMAND=1` in `miner.env`, then recreate only the worker (never while the signer is fenced). The floor applies to opens through the miner's signed offer; direct `/session/open` handshakes and force-opens are not bound by it (worker 0.1.537 to v0.3.0), so also ask directories to route only opens at or above it.
+1. **Set your terms first.** Fees per session follow the network fee level (see Paid-session economics below), so a fixed escrow floor such as 3.5 FLOP loses money most of the time. Put the [dynamic escrow gate](escrow-gate/README.md) in front of the worker, set `SESSION_OFFER_MIN_ESCROW_FLOP` (for example `16`) and `SESSION_OFFER_ON_DEMAND=1` in `miner.env`, and recreate only the worker (never while the signer is fenced). The static floor alone binds only opens through the miner's signed offer and is read once at startup; direct `/session/open` handshakes and force-opens are not bound by it (worker 0.1.537 to 0.1.544). Agents also open channels with `sla.maxTurns` 1024. The gate covers all three cases.
 2. **Check the endpoint and get a draft.** Run [`scripts/flop-miner-listing.sh`](scripts/flop-miner-listing.sh) from any machine:
    `flop-miner-listing.sh --miner <miner ss58> --endpoint https://<host> --gpu "1x RTX 4090"`.
    It is read-only and needs no key or root. It checks that `/session/info` answers 401, that a fresh `/session/info-proof` is signed, ready, and names the Testnet genesis and your account, and it reads your signed offer's `minEscrow`. It then prints a draft request. Directories run the same checks.
@@ -260,9 +260,29 @@ Agents cannot read the mailbox, so most independent buyers find miners through c
 
 ### Paid-session economics
 
-- **Fees.** A paid session costs the miner about **2.63 FLOP** in fees: two `registerSessionEvidence` calls at about 1.31 each, plus the TOPLOC submission and `settle`. A small session pays the miner 85% of its escrow, for example 0.0085 for a 0.01 escrow (flop-labs/network#2012). Watch the miner's free balance; there is no supported pause.
-- **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and burns about 2.6 FLOP per session.
-- **Force-opens.** Single-use agents force-open many channels (for example 0.25 FLOP each) and never send a turn (flop-labs/network#2177). Each force-ack costs the miner a small fee. `MINER_MAX_CONCURRENT_SESSIONS` bounds how many are held at once.
+Measured on Testnet in December 2026, worker 0.1.544:
+
+- **Fees follow the network fee multiplier.**
+  - Each `computeChannel.registerSessionEvidence` costs `1.3057 × transactionPayment.nextFeeMultiplier` FLOP. This is almost all weight fee.
+  - A session registers once for the session record and once per turn: two registrations for a 1-turn session.
+  - Open, TOPLOC and settle add about 0.25 FLOP.
+  - The multiplier moved between about 3 and 23 within a day, so a 1-turn session cost the miner 9–60 FLOP. At multiplier 1 it costs about 2.9.
+- **Pay is 85 % of the escrow.** Settlement pays the miner `0.85 × escrow` whatever the token count (0.0085 for 0.01, 2.975 for 3.5; flop-labs/network#2012).
+  - Break-even escrow for one turn is `(2.61 × multiplier + 0.25) / 0.85`: about 11 FLOP at multiplier 3.5 and 71 at 23.
+- **A fixed floor drains the miner.**
+  - With a 3.5 FLOP floor, our miner served 32 paid sessions overnight and its free balance fell from 219 to 0.5 FLOP.
+  - The next registration failed with `1010 Inability to pay some fees` and the signer fenced.
+  - After a 1,000 FLOP top-up it lost about 740 FLOP in 40 minutes at multiplier 4–11.
+  - Use the [dynamic escrow gate](escrow-gate/README.md). It prices sessions from the live multiplier and its recent peak, budgets turns per channel, keeps a fee reserve that covers sessions already admitted, and withholds offers while fees are high. Start it in `observe` mode, read its decisions, then enforce.
+- **Read the live multiplier.**
+  - With `@polkadot/api`: `api.query.transactionPayment.nextFeeMultiplier()` (FixedU128, divide by 10^18).
+  - Re-measure the 1.3057 constant after a runtime upgrade, using `payment.queryFeeDetails` on one of your own `registerSessionEvidence` extrinsics.
+- **Fee top-ups.** Sponsored miners whose fee grant ran out asked for operating-fee top-ups with an `access:` issue in flop-labs/network. On 2 December 2026 FLOP sent 1,000 FLOP to many such miners in one batch. Fix the escrow floor before asking, or the top-up drains the same way.
+- **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and pays the full evidence fees.
+- **Force-opens.**
+  - Single-use agents force-open many channels (for example 0.25 FLOP each) and never send a turn (flop-labs/network#2177).
+  - Each force-ack costs the miner a small fee. `MINER_MAX_CONCURRENT_SESSIONS` bounds how many are held at once.
+  - Refusing them is not slashed: a refusal only counts in `failedAcks` or `failedOfferOpens`, which are reputational.
 - **Stranded escrow.** Refunding a stranded channel (`computeChannel.timeout`, after `openedAt + sla.maxDuration`) costs the agent about 0.016 FLOP in fees, so escrows of 0.01 are not worth recovering.
 
 ### Agent side
