@@ -84,7 +84,9 @@ operations skills**. Every published `SKILL.md` is linked below.
   Testnet: genesis, model and decode-policy preflight, sponsorship, vLLM
   backend and worker, session endpoint behind TLS or a tunnel, calibration,
   signer-fence recovery, discovery and directory listing, paid-session
-  economics, health checks, downtime budget, and safe retirement. Includes an
+  economics, health checks, downtime budget, and safe retirement. Includes a
+  [dynamic escrow gate](flop/escrow-gate/README.md) that refuses sessions whose
+  escrow cannot pay the evidence fees at the current network fee level, and an
   [agent kit](flop/agent-kit/README.md): faucet, paid sessions with independent
   miners, and model-free Telegram monitoring.
 - [Fuel](fuel/SKILL.md) — Fuel Ignition fuel-core full-node and GraphQL
