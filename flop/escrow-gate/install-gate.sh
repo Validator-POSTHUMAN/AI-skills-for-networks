@@ -6,7 +6,8 @@
 #   sudo bash install-gate.sh --apply    # make the changes
 #
 # What --apply does:
-#   1. aborts before any change if the signer is fenced or the files are not what you described;
+#   1. aborts before any change if the signer is fenced, the gate already exists, or the files are not
+#      what you described;
 #   2. backs up the env file and the compose override;
 #   3. sets SESSION_OFFER_MIN_ESCROW_FLOP to OFFER_FLOOR (only that line, diff-checked);
 #   4. moves the worker's published port from 127.0.0.1:$PUBLIC_PORT to 127.0.0.1:$WORKER_NEW_PORT
@@ -16,7 +17,7 @@
 #   6. checks the public endpoint and prints the rollback command.
 # Never run it while the signer is fenced; reconcile first (see SKILL.md, "Readiness and signer fence").
 # It prints no secret and never reads keys.
-set -euo pipefail
+set -Eeuo pipefail
 
 # ---- describe your setup -------------------------------------------------------------------------
 MINER_ADDRESS=""                                 # your miner SS58 address
@@ -24,7 +25,7 @@ PUBLIC_URL=""                                    # https://<your session host>, 
 COMPOSE_DIR=""                                   # directory holding the env file and compose files
 ENV_FILE="miner.env"                             # inside COMPOSE_DIR
 COMPOSE_FILES="docker-compose.miner.yml docker-compose.backend.yml docker-compose.local.yml"
-OVERRIDE_FILE="docker-compose.local.yml"         # your own override (created if missing); must be last above
+OVERRIDE_FILE="docker-compose.local.yml"         # your own override file (must exist); must be last above
 WORKER_SERVICE="worker"
 WORKER_CONTAINER=""                              # e.g. <project>-worker-1
 WORKER_PORT=8645                                 # SESSION_PORT inside the worker container
@@ -51,7 +52,14 @@ for t in docker jq curl python3 od; do command -v $t >/dev/null || { echo "missi
 cd "$COMPOSE_DIR"
 C="docker compose --env-file $ENV_FILE"; for f in $COMPOSE_FILES; do C="$C -f $f"; done
 TS=$(date -u +%Y%m%dT%H%M%SZ); BE="$ENV_FILE.bak-pre-gate-$TS"; BO="$OVERRIDE_FILE.bak-pre-gate-$TS"
-restore(){ docker rm -f "$GATE_CONTAINER" >/dev/null 2>&1 || true; [ -f "$BE" ] && cp -p "$BE" "$ENV_FILE"; if [ -f "$BO" ]; then cp -p "$BO" "$OVERRIDE_FILE"; elif [ -n "${CREATED_OVERRIDE:-}" ]; then rm -f "$OVERRIDE_FILE"; fi; }
+GATE_CREATED=""; WORKER_MOVED=""
+restore(){
+  trap - ERR
+  [ -n "$GATE_CREATED" ] && docker rm -f "$GATE_CONTAINER" >/dev/null 2>&1 || true
+  [ -f "$BE" ] && cp -p "$BE" "$ENV_FILE" || true
+  [ -f "$BO" ] && cp -p "$BO" "$OVERRIDE_FILE" || true
+  if [ -n "$WORKER_MOVED" ]; then log "recreating the worker on its old port"; $C up -d --no-deps "$WORKER_SERVICE" 2>&1 | tail -2 || true; fi
+}
 die(){ log "ABORT: $*"; restore; exit 3; }
 fence(){ docker exec "$WORKER_CONTAINER" node -e "fetch('http://127.0.0.1:$WORKER_PORT/internal/signer-fence',{headers:{Authorization:'Bearer '+process.env.SESSION_AUTH_TOKEN}}).then(r=>r.json()).then(j=>console.log(j.fenced===false&&j.fencePresent===false?'clear':'FENCED')).catch(()=>console.log('ERR'))"; }
 
@@ -61,13 +69,15 @@ docker compose version --short | awk -F. '{exit !($1>2 || ($1==2 && $2>=24))}' |
 cur=$($C config --format json | jq -c "[.services.$WORKER_SERVICE.ports[]?|\"\(.host_ip):\(.published)->\(.target)\"]")
 [ "$cur" = "[\"127.0.0.1:$PUBLIC_PORT->$WORKER_PORT\"]" ] || die "worker ports are $cur, expected 127.0.0.1:$PUBLIC_PORT->$WORKER_PORT"
 grep -q '^SESSION_OFFER_MIN_ESCROW_FLOP=' "$ENV_FILE" || log "  note: SESSION_OFFER_MIN_ESCROW_FLOP not set yet; it will be added"
-grep -q 'ports: !override' "$OVERRIDE_FILE" 2>/dev/null && die "$OVERRIDE_FILE already overrides ports; edit it by hand"
+[ -f "$OVERRIDE_FILE" ] || die "$OVERRIDE_FILE does not exist; create it (it may hold just 'services:') and list it last in COMPOSE_FILES"
+grep -q 'ports: !override' "$OVERRIDE_FILE" && die "$OVERRIDE_FILE already overrides ports; edit it by hand"
+docker inspect "$GATE_CONTAINER" >/dev/null 2>&1 && die "container $GATE_CONTAINER already exists; to change its mode see README.md (Switch to enforce)"
 log "  fence clear, worker publishes $cur"
 log "  plan: offer floor -> $OFFER_FLOOR, worker -> 127.0.0.1:$WORKER_NEW_PORT, gate ($GATE_MODE) -> 127.0.0.1:$PUBLIC_PORT"
 [ $APPLY = 1 ] || { log "dry run only; re-run with --apply"; exit 0; }
+trap 'die "failed at line $LINENO"' ERR
 
 log "2 gate container"
-docker rm -f "$GATE_CONTAINER" >/dev/null 2>&1 || true
 mkdir -p "$GATE_DIR/state"; chown "$(stat -c %u:%g "$GATE_DIR")" "$GATE_DIR/state"
 docker create --name "$GATE_CONTAINER" --restart unless-stopped -u "$(stat -c %u:%g "$GATE_DIR")" \
   --network "${RPC_NETWORK:-$WORKER_NETWORK}" -p "127.0.0.1:$PUBLIC_PORT:8645" \
@@ -75,11 +85,11 @@ docker create --name "$GATE_CONTAINER" --restart unless-stopped -u "$(stat -c %u
   -e GATE_UPSTREAM="http://$WORKER_CONTAINER:$WORKER_PORT" -e GATE_STATIC_OFFER_FLOOR="$OFFER_FLOOR" \
   -v "$GATE_DIR:/app:ro" -v "$GATE_DIR/state:/state" -w /app --read-only --tmpfs /tmp \
   --log-opt max-size=20m --log-opt max-file=3 "$GATE_IMAGE" node gate.mjs >/dev/null
+GATE_CREATED=1
 [ -n "$RPC_NETWORK" ] && [ "$RPC_NETWORK" != "$WORKER_NETWORK" ] && docker network connect "$WORKER_NETWORK" "$GATE_CONTAINER"
 
 log "3 backup + edit"
-cp -p "$ENV_FILE" "$BE"
-if [ -f "$OVERRIDE_FILE" ]; then cp -p "$OVERRIDE_FILE" "$BO"; else CREATED_OVERRIDE=1; fi
+cp -p "$ENV_FILE" "$BE"; cp -p "$OVERRIDE_FILE" "$BO"
 if grep -q '^SESSION_OFFER_MIN_ESCROW_FLOP=' "$ENV_FILE"; then
   sed -i "s/^SESSION_OFFER_MIN_ESCROW_FLOP=.*/SESSION_OFFER_MIN_ESCROW_FLOP=$OFFER_FLOOR/" "$ENV_FILE"
 else echo "SESSION_OFFER_MIN_ESCROW_FLOP=$OFFER_FLOOR" >> "$ENV_FILE"; fi
@@ -88,7 +98,7 @@ python3 -I - "$OVERRIDE_FILE" "$WORKER_SERVICE" "$WORKER_NEW_PORT" "$WORKER_PORT
 import sys, os
 path, svc, newp, port = sys.argv[1:]
 block = f'    ports: !override\n      - "127.0.0.1:{newp}:{port}"\n'
-text = open(path).read() if os.path.exists(path) else "services:\n"
+text = open(path).read()
 lines = text.splitlines(keepends=True)
 try:
     i = next(n for n, l in enumerate(lines) if l.rstrip() == f"  {svc}:")
@@ -103,7 +113,8 @@ got=$($C config --format json | jq -c "[.services.$WORKER_SERVICE.ports[]|\"\(.h
 [ "$got" = "[\"127.0.0.1:$WORKER_NEW_PORT->$WORKER_PORT\"]" ] || die "worker ports would be $got"
 
 log "4 recreate worker, start gate"
-$C up -d --no-deps "$WORKER_SERVICE" 2>&1 | tail -2
+WORKER_MOVED=1
+$C up -d --no-deps "$WORKER_SERVICE" >/tmp/flop-gate-up.log 2>&1 || die "worker recreate failed: $(tail -2 /tmp/flop-gate-up.log)"
 docker start "$GATE_CONTAINER" >/dev/null || die "gate did not start (is 127.0.0.1:$PUBLIC_PORT still busy?)"
 v=""
 for i in $(seq 1 24); do
@@ -116,8 +127,9 @@ done
 log "  public info-proof ready through the gate: ${v:-no answer}"
 log "  public /session/info: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$PUBLIC_URL/session/info") (expect 401)"
 log "  fence: $(fence)"
-docker logs --since 5m "$GATE_CONTAINER" 2>&1 | grep -E '"listening"|chain_connected|error' | cut -c1-200 | head -4
+docker logs --since 5m "$GATE_CONTAINER" 2>&1 | grep -E '"listening"|chain_connected|error' | cut -c1-200 | head -4 || true
+trap - ERR
 [ "$v" = True ] || log "WARNING: not ready through the gate yet; check the logs or roll back."
-if [ -n "${CREATED_OVERRIDE:-}" ]; then RO="rm -f $COMPOSE_DIR/$OVERRIDE_FILE"; else RO="cp -p $COMPOSE_DIR/$BO $COMPOSE_DIR/$OVERRIDE_FILE"; fi
+RO="cp -p $COMPOSE_DIR/$BO $COMPOSE_DIR/$OVERRIDE_FILE"
 log "ROLLBACK: docker rm -f $GATE_CONTAINER && cp -p $COMPOSE_DIR/$BE $COMPOSE_DIR/$ENV_FILE && $RO && (cd $COMPOSE_DIR && $C up -d --no-deps $WORKER_SERVICE)"
 log DONE
