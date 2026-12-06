@@ -5,20 +5,26 @@ for the evidence fees at the current network fee level, so the miner's fee balan
 
 ## Why a fixed floor is not enough
 
-Measured on Testnet, December 2026 (worker 0.1.544):
+**Costs since runtime 1014047 (4 December 2026).** Every fee a session costs the miner is a weight fee, so it scales with `transactionPayment.nextFeeMultiplier`. Measured on Testnet blocks of 4–6 December 2026, at multipliers 109–1026 (`tools/fee-ratios.mjs`), in FLOP per multiplier unit:
 
-- **Cost.** Each `computeChannel.registerSessionEvidence` costs `1.3057 × NextFeeMultiplier` FLOP.
-  - The fee is almost all weight fee; the length fee is negligible.
-  - A session registers once for the session record and once per turn: two registrations for one turn.
-- **Pay.** Settlement pays the miner **85 % of the escrow**, whatever the number of tokens.
-- **Multiplier.** `transactionPayment.nextFeeMultiplier` moved between about 3 and 23 within one day. It went from 4 to 23.5 in about 1,000 blocks.
-
-| Multiplier | Miner cost per 1-turn session | Break-even escrow | With ×1.5 margin |
+| Call | p50 | p90 / p99 | Notes |
 |---|---|---|---|
-| 1 | 2.9 FLOP | 3.4 | 4.9 |
-| 3.5 | 9.4 | 11 | 16 |
-| 10 | 26 | 31 | 46 |
-| 23 | 60 | 71 | 106 |
+| `settle` | 0.0178 | 0.0183 (p90) | not refunded; once per session |
+| `submitToplocEvidence` | 0.0022 | 0.0024 (p90) | once per session |
+| `forceAck` | 0.0040 | 0.0040 (p90) | on a force open |
+| `registerSessionEvidence`, charged | 0.0004 | 0.0019 (p99) | 1 + turns per session, after the refund |
+| `registerSessionEvidence`, **quoted** | 1.3057 | | must be **free** at each submission |
+
+- **The quote is the catch.** The runtime refunds evidence fees down to the weight used, but the free balance must still hold the full quote of `1.3057 × multiplier` when the call is submitted. If it cannot, the call fails with `1010 Inability to pay some fees` and the signer fences (flop-labs/network#2931). At multipliers of 300–700 that is 400–900 FLOP.
+- **Pay.** Settlement pays the miner **85 % of the escrow**, whatever the number of tokens.
+- **Before 1014047** every registration cost the full `1.3057 × multiplier`. That is what drained miners in early December, and what older versions of this gate priced.
+
+| Multiplier | Miner cost per 1-turn session | Break-even escrow | Free balance needed for the quote |
+|---|---|---|---|
+| 10 | 0.3 FLOP | 0.4 | 13 |
+| 100 | 2.9 | 3.4 | 131 |
+| 300 | 8.6 | 10 | 392 |
+| 700 | 20 | 24 | 914 |
 
 **What went wrong with a fixed 3.5 FLOP floor.**
 - On the night of 1–2 December, a 4090 miner's free balance fell from 219 to 0.5 FLOP while it served 32 paid sessions. On 2 December it lost about 740 FLOP in 40 minutes.
@@ -36,9 +42,9 @@ never logged. The gate acts only on these endpoints:
 
 | Request | Gate decision |
 |---|---|
-| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`, `sla.maxDuration`). Turn budget = `floor((0.85 × escrow − overhead) / (1.3057 × pricing multiplier)) − 1`, capped at `maxTurns` and at what the fee reserve can still carry. Answers **402** with `minEscrowFlop` when the escrow pays for less than one turn, and **503** (retry later) when the reserve cannot carry one more turn after the fees still owed by admitted sessions. |
+| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`, `sla.maxDuration`). Turn budget = `floor((0.85 × escrow − fixed) / evidence) − 1`, where `fixed` = (settle + TOPLOC + forceAck units) × pricing multiplier + overhead and `evidence` = the charged evidence unit × pricing multiplier; capped at `maxTurns` and at what the balance can still carry. Answers **402** with `minEscrowFlop` when the escrow pays for less than one turn; **503** `fee_float` when the free balance, minus the fees still owed by admitted sessions and the reserve, cannot hold the up-front evidence quote; **503** `fee_reserve` when it cannot carry one more turn. |
 | `POST /session/turn` | **402** once the channel has used its turn budget. |
-| `POST /session/offer` | **503** while the dynamic floor is above the static offer floor, or the reserve is short. |
+| `POST /session/offer` | **503** while the dynamic floor is above the static offer floor, while the free balance cannot hold the up-front evidence quote (`fee_float`), or while the reserve is short. |
 | `POST /session/close` | Passed; the session stops counting against the reserve. |
 
 - **Pricing multiplier** = `max(current × GATE_MARGIN, highest multiplier of the last GATE_PEAK_BLOCKS blocks)`.
@@ -65,9 +71,13 @@ never logged. The gate acts only on these endpoints:
 | `GATE_PEAK_BLOCKS` | `1200` | peak window, about one `maxDuration` at ~1 s blocks |
 | `GATE_RESERVE` | `40` | FLOP kept free so the signer never fences on fees |
 | `GATE_STATIC_OFFER_FLOOR` | `16` | must equal `SESSION_OFFER_MIN_ESCROW_FLOP` in the worker env |
-| `GATE_FEE_UNIT` | `1.3057` | FLOP per registration at multiplier 1; re-measure after runtime upgrades |
+| `GATE_QUOTE_EVIDENCE` | `1.3057` | up-front quote per evidence registration at multiplier 1 (the free balance must hold it); `GATE_FEE_UNIT` is read as a fallback |
+| `GATE_UNIT_EVIDENCE` | `0.0019` | evidence fee charged after the refund, per multiplier unit (p99) |
+| `GATE_UNIT_SETTLE` | `0.0183` | `settle` fee per multiplier unit (p90) |
+| `GATE_UNIT_TOPLOC` | `0.0024` | `submitToplocEvidence` fee per multiplier unit (p90) |
+| `GATE_UNIT_ACK` | `0.0040` | `forceAck` fee per multiplier unit, counted for every session |
 | `GATE_PAYOUT` | `0.85` | miner share of the escrow at settlement |
-| `GATE_OVERHEAD` | `0.25` | other per-session fees (open, TOPLOC, settle) |
+| `GATE_OVERHEAD` | `0.05` | base and length fees per session, FLOP (not multiplier-scaled) |
 | `GATE_STALE_MS` | `60000` | no new head for this long → treated as no chain view |
 | `GATE_CHAIN_TIMEOUT_MS` | `3000` | channel read timeout on `/session/open` |
 | `GATE_TTL_GRACE_MS` | `300000` | an admitted session is kept this long after its `sla.maxDuration` |
@@ -107,7 +117,7 @@ Your local tools that reach the worker with `docker exec … 127.0.0.1:8645` are
   - `GET /session/info` (401);
   - `POST /session/info-proof` with the same challenge (identical apart from the signature);
   - `POST /session/offer`.
-- **Status line.** Every 5 minutes the log has a `status` line with `mult`, `pricing`, `floor`, `free`, `active` and `owed`.
+- **Status line.** Every 5 minutes the log has a `status` line with `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
 - **Logged decisions.** Every open decision is logged with `escrow`, `maxTurns`, `floor` and `allowedTurns`. A refused open looks like this:
   `{"ev":"/session/open","decision":"refused","why":"escrow_below_dynamic_floor","escrow":7.32,"maxTurns":1,"floor":72.86,...}`
 
@@ -122,8 +132,13 @@ The tunnel needs no change; it targets the same port.
 
 ## Limits
 
-- The fee constants are measurements, not protocol constants. Re-measure `GATE_FEE_UNIT` after a runtime upgrade:
-  `payment.queryFeeDetails` on one of your `registerSessionEvidence` extrinsics, divided by the multiplier at its parent block.
+- The fee constants are measurements, not protocol constants. Re-measure them after every runtime upgrade with `tools/fee-ratios.mjs`. It is read-only: it samples recent blocks and prints each miner call's paid fee divided by the multiplier at its parent block.
+
+  ```sh
+  docker run --rm --network <rpc network> -e RPC=ws://<rpc>:9944 -v "$PWD":/app -w /app node:24-alpine node tools/fee-ratios.mjs
+  ```
+
+  The up-front evidence quote is `payment.queryFeeDetails` on a `registerSessionEvidence` extrinsic, divided by the multiplier.
 - The turn budget is tracked by the gate. Turns that reach the worker without the gate (for example, another proxy) are not counted.
 - While there is no fresh chain view the gate fails open and passes everything (see Fail-open).
 - The gate does not know the escrow before `/session/open`. A force-open that the gate refuses still cost the agent its open fee, and it raises your `failedAcks` counter.

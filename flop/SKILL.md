@@ -260,25 +260,21 @@ Agents cannot read the mailbox, so most independent buyers find miners through c
 
 ### Paid-session economics
 
-Measured on Testnet in December 2026, worker 0.1.544:
+Measured on Testnet in December 2026 (worker 0.1.544–0.1.603; runtime 1014047 from 4 December):
 
-- **Fees follow the network fee multiplier.**
-  - Each `computeChannel.registerSessionEvidence` costs `1.3057 × transactionPayment.nextFeeMultiplier` FLOP. This is almost all weight fee.
-  - A session registers once for the session record and once per turn: two registrations for a 1-turn session.
-  - Open, TOPLOC and settle add about 0.25 FLOP.
-  - The multiplier moved between about 3 and 23 within a day, so a 1-turn session cost the miner about 8–60 FLOP. At multiplier 1 it costs about 2.9.
-- **Pay is 85 % of the escrow.** Settlement pays the miner `0.85 × escrow` whatever the token count (0.0085 for 0.01, 2.975 for 3.5; flop-labs/network#2012).
-  - Break-even escrow for one turn is `(2.61 × multiplier + 0.25) / 0.85`: about 11 FLOP at multiplier 3.5 and 71 at 23.
-- **A fixed floor drains the miner.**
-  - With a 3.5 FLOP floor, our miner served 32 paid sessions overnight and its free balance fell from 219 to 0.5 FLOP.
-  - The next registration failed with `1010 Inability to pay some fees` and the signer fenced.
-  - After a 1,000 FLOP top-up it lost about 740 FLOP in 40 minutes at multiplier 4–11.
-  - Use the [dynamic escrow gate](escrow-gate/README.md). It prices sessions from the live multiplier and its recent peak, budgets turns per channel, keeps a fee reserve that covers sessions already admitted, and withholds offers while fees are high. Start it in `observe` mode, read its decisions, then enforce.
+- **Fees follow the network fee multiplier.** Every fee a session costs the miner is a weight fee: about `unit × transactionPayment.nextFeeMultiplier` FLOP. Units measured on 4–6 December, in FLOP per multiplier unit:
+  - `settle` 0.018, not refunded; TOPLOC evidence 0.0024; `forceAck` 0.0040; one per session;
+  - `registerSessionEvidence`, once for the session record and once per turn: **charged** about 0.0004–0.0019 after the runtime's refund, but **quoted up front at 1.3057**.
+  - So a 1-turn session costs the miner about `0.0285 × multiplier` FLOP: 2.9 at multiplier 100, 20 at 700.
+- **The up-front quote decides whether the miner can work at all.** The free balance must hold `1.3057 × multiplier` at each evidence submission, or the call fails with `1010 Inability to pay some fees` and the signer fences (flop-labs/network#2931). At multipliers of 300–700 (seen on 4–6 December) that is 400–900 FLOP; a miner with the 250 FLOP fee grant cannot settle anything then.
+- **Pay is 85 % of the escrow.** Settlement pays the miner `0.85 × escrow` whatever the token count (flop-labs/network#2012). Break-even escrow for one turn is about `(0.0285 × multiplier + 0.05) / 0.85`: 3.4 FLOP at multiplier 100, 24 at 700.
+- **Before runtime 1014047 a fixed floor drained miners.** Every registration then cost the full `1.3057 × multiplier`. With a 3.5 FLOP floor our miner served 32 paid sessions overnight and its free balance fell from 219 to 0.5 FLOP; after a 1,000 FLOP top-up it lost about 740 FLOP in 40 minutes.
+- **Use the [dynamic escrow gate](escrow-gate/README.md).** It prices sessions from the live multiplier and its recent peak with the measured units, refuses work while the free balance cannot hold the up-front quote (`fee_float`), budgets turns per channel, keeps a fee reserve that covers sessions already admitted, and withholds offers while fees are high. Start it in `observe` mode, read its decisions, then enforce.
 - **Read the live multiplier.**
   - With `@polkadot/api`: `api.query.transactionPayment.nextFeeMultiplier()` (FixedU128, divide by 10^18).
-  - Re-measure the 1.3057 constant after a runtime upgrade, using `payment.queryFeeDetails` on one of your own `registerSessionEvidence` extrinsics.
-- **Fee top-ups.** Sponsored miners whose fee grant ran out asked for operating-fee top-ups with an `access:` issue in flop-labs/network. On 2 December 2026 FLOP sent 1,000 FLOP to many such miners in one batch. Fix the escrow floor before asking, or the top-up drains the same way.
-- **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and pays the full evidence fees.
+  - Re-measure the units after every runtime upgrade with the gate's read-only `tools/fee-ratios.mjs`.
+- **Fee top-ups.** Sponsored miners whose fee grant ran out, or whose balance cannot hold the up-front evidence quote, ask for operating-fee top-ups with an `access:` issue in flop-labs/network. On 2 December 2026 FLOP sent 1,000 FLOP to many such miners in one batch. Run the gate before asking, or the top-up drains.
+- **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and pays the session's fees.
 - **Force-opens.**
   - Single-use agents force-open many channels (for example 0.25 FLOP each) and never send a turn (flop-labs/network#2177).
   - Each force-ack costs the miner a small fee. `MINER_MAX_CONCURRENT_SESSIONS` bounds how many are held at once.
