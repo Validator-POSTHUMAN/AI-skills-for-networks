@@ -40,12 +40,19 @@ const UPSTREAM = new URL(E.GATE_UPSTREAM);
 const RPC = E.GATE_RPC;
 const MINER = E.GATE_MINER;
 const PORT = Number(E.GATE_PORT || 8645);
-// FLOP per unit of NextFeeMultiplier:
-const QUOTE_EVIDENCE = Number(E.GATE_QUOTE_EVIDENCE || E.GATE_FEE_UNIT || 1.3057); // up-front quote the free balance must hold
-const UNIT_EVIDENCE = Number(E.GATE_UNIT_EVIDENCE || 0.0019); // charged per registration after the refund (p99)
-const UNIT_SETTLE = Number(E.GATE_UNIT_SETTLE || 0.0183);     // settle, not refunded (p90)
-const UNIT_TOPLOC = Number(E.GATE_UNIT_TOPLOC || 0.0024);     // submitToplocEvidence (p90)
-const UNIT_ACK = Number(E.GATE_UNIT_ACK || 0.0040);           // forceAck, counted for every session
+// Fees per call = FIX (FLOP, independent of the multiplier) + UNIT × NextFeeMultiplier.
+// Defaults: runtime 1014049 (7 Dec 2026, capped multiplier, ≤ ~100), fitted on every miner call of its first
+// ~2,300 blocks (tools/fee-ratios-1014049.mjs, tools/evidence-quote.mjs), rounded up. For 1014047 set the FIX_* to 0
+// and the UNIT_* to its values (evidence 0.0019, settle 0.0183, toploc 0.0024, ack 0.0040).
+const QUOTE_EVIDENCE = Number(E.GATE_QUOTE_EVIDENCE || E.GATE_FEE_UNIT || 1.3057); // up-front quote the free balance must hold (1014047 weight; kept as the safe bound)
+const UNIT_EVIDENCE = Number(E.GATE_UNIT_EVIDENCE ?? 0.016);  // per registration (runtime cap 0.012 × mult for our own untipped registrations)
+const FIX_EVIDENCE = Number(E.GATE_FIX_EVIDENCE ?? 0.45);
+const UNIT_SETTLE = Number(E.GATE_UNIT_SETTLE ?? 0.006);      // settle, not refunded
+const FIX_SETTLE = Number(E.GATE_FIX_SETTLE ?? 0.25);
+const UNIT_TOPLOC = Number(E.GATE_UNIT_TOPLOC ?? 0.003);      // submitToplocEvidence
+const FIX_TOPLOC = Number(E.GATE_FIX_TOPLOC ?? 0.08);
+const UNIT_ACK = Number(E.GATE_UNIT_ACK ?? 0.005);            // forceAck, counted for every session
+const FIX_ACK = Number(E.GATE_FIX_ACK ?? 0.05);
 const MARGIN = Number(E.GATE_MARGIN || 1.5);
 const PAYOUT = Number(E.GATE_PAYOUT || 0.85);
 const OVERHEAD = Number(E.GATE_OVERHEAD || 0.05);       // base and length fees per session, FLOP (not multiplier-scaled)
@@ -96,8 +103,8 @@ async function connect() {
 const fresh = () => mult != null && Date.now() - headAt < STALE_MS;
 const peak = () => peaks.reduce((x, [, m]) => Math.max(x, m), 0);
 const pricingMult = () => (mult == null ? null : Math.max(mult * MARGIN, peak()));
-const regCost = () => UNIT_EVIDENCE * pricingMult();                                   // one evidence registration, after refund
-const fixedCost = () => (UNIT_SETTLE + UNIT_TOPLOC + UNIT_ACK) * pricingMult() + OVERHEAD; // per session, whatever its turns
+const regCost = () => FIX_EVIDENCE + UNIT_EVIDENCE * pricingMult();                    // one evidence registration
+const fixedCost = () => FIX_SETTLE + FIX_TOPLOC + FIX_ACK + (UNIT_SETTLE + UNIT_TOPLOC + UNIT_ACK) * pricingMult() + OVERHEAD; // per session, whatever its turns
 const quote = () => QUOTE_EVIDENCE * pricingMult();                                    // must be free at each submission
 // Smallest escrow that pays for the session's fixed fees plus open + 1 turn at the pricing multiplier.
 const dynamicFloor = () => (fixedCost() + 2 * regCost()) / PAYOUT;
@@ -235,7 +242,7 @@ server.headersTimeout = 70_000;
 server.requestTimeout = 0; // turns stream for minutes
 
 // Listen first: the miner stays reachable even while the RPC is down (decisions then pass).
-server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR }));
+server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR }));
 connect().catch((e) => log({ ev: 'chain_connect_error', err: String(e.message || e).slice(0, 200) }));
 setInterval(() => {
   prune(); save();

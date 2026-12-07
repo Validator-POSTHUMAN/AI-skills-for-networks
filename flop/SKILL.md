@@ -260,7 +260,9 @@ Agents cannot read the mailbox, so most independent buyers find miners through c
 
 ### Paid-session economics
 
-Measured on Testnet in December 2026 (worker 0.1.544–0.1.603; runtime 1014047 from 4 December):
+Measured on Testnet in December 2026 (worker 0.1.544–0.1.603; runtime 1014047 from 4 December, 1014049 from 7 December):
+
+- **Since runtime 1014049 (7 December) fees are small.** The fee multiplier is capped (2–100 in its first hours; SDK and CLI refuse to open sessions above 50), and each call costs a fixed part plus a multiplier part: evidence about `0.42 + 0.016 × mult`, `settle` about `0.18 + 0.004 × mult`, TOPLOC about `0.06 + 0.002 × mult` FLOP. A 1-turn session costs the miner about 1.6 FLOP at multiplier 5 and about 6 FLOP at 100. The gate's defaults follow these numbers; the points below describe 1014047.
 
 - **Fees follow the network fee multiplier.** Every fee a session costs the miner is a weight fee: about `unit × transactionPayment.nextFeeMultiplier` FLOP. Units measured on 4–6 December, in FLOP per multiplier unit:
   - `settle` 0.018, not refunded; TOPLOC evidence 0.0024; `forceAck` 0.0040; one per session;
@@ -272,7 +274,7 @@ Measured on Testnet in December 2026 (worker 0.1.544–0.1.603; runtime 1014047 
 - **Use the [dynamic escrow gate](escrow-gate/README.md).** It prices sessions from the live multiplier and its recent peak with the measured units, refuses work while the free balance cannot hold the up-front quote (`fee_float`), budgets turns per channel, keeps a fee reserve that covers sessions already admitted, and withholds offers while fees are high. Start it in `observe` mode, read its decisions, then enforce.
 - **Read the live multiplier.**
   - With `@polkadot/api`: `api.query.transactionPayment.nextFeeMultiplier()` (FixedU128, divide by 10^18).
-  - Re-measure the units after every runtime upgrade with the gate's read-only `tools/fee-ratios.mjs`.
+  - Re-measure the fees after every runtime upgrade with the gate's read-only tools (`tools/spec-check.mjs` finds the upgrade block, `tools/fee-ratios-1014049.mjs` measures each call from it).
 - **Fee top-ups.** Sponsored miners whose fee grant ran out, or whose balance cannot hold the up-front evidence quote, ask for operating-fee top-ups with an `access:` issue in flop-labs/network. On 2 December 2026 FLOP sent 1,000 FLOP to many such miners in one batch. Run the gate before asking, or the top-up drains.
 - **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and pays the session's fees.
 - **Force-opens.**

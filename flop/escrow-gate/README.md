@@ -5,7 +5,20 @@ for the evidence fees at the current network fee level, so the miner's fee balan
 
 ## Why a fixed floor is not enough
 
-**Costs since runtime 1014047 (4 December 2026).** Every fee a session costs the miner is a weight fee, so it scales with `transactionPayment.nextFeeMultiplier`. Measured on Testnet blocks of 4–6 December 2026, at multipliers 109–1026 (`tools/fee-ratios.mjs`), in FLOP per multiplier unit:
+**Costs since runtime 1014049 (7 December 2026, block 1,024,892).** The fee multiplier is now capped: it stayed between 2 and 100 in the first ~2,300 blocks, and the SDK and CLI refuse to open sessions above 50. Fees gained a part that does not depend on the multiplier, so the gate prices each call as `FIX + UNIT × multiplier`. Fitted on every miner call of those blocks (`tools/fee-ratios-1014049.mjs`, `tools/evidence-quote.mjs`) and rounded up:
+
+| Call | Fitted fee, FLOP | Gate default (`FIX` + `UNIT` × mult) |
+|---|---|---|
+| `registerSessionEvidence` | 0.42 + 0.0157 × mult (all miners; tips included) | 0.45 + 0.016 × mult |
+| `settle` | 0.18 + 0.0037 × mult (few samples) | 0.25 + 0.006 × mult |
+| `submitToplocEvidence` | 0.06 + 0.0020 × mult | 0.08 + 0.003 × mult |
+| `forceAck` | p50 0.04 FLOP | 0.05 + 0.005 × mult |
+
+- The runtime caps the inclusion fee of a fresh, successful evidence registration at `computeChannel.sessionEvidenceInclusionFeeCap` = 0.012 FLOP × multiplier, plus any tip.
+- The up-front evidence quote could not be read for 1014049 (`TransactionPaymentApi_query_info` traps on these calls), so the gate keeps the 1014047 bound of `1.3057 × multiplier`. With the multiplier capped at about 100 that is at most about 160 FLOP.
+- A 1-turn session at multiplier 5 costs the miner about 1.6 FLOP, at multiplier 100 about 6 FLOP.
+
+**Costs under runtime 1014047 (4–7 December 2026).** Every fee a session costs the miner is a weight fee, so it scales with `transactionPayment.nextFeeMultiplier`. Measured on Testnet blocks of 4–6 December 2026, at multipliers 109–1026 (`tools/fee-ratios.mjs`), in FLOP per multiplier unit:
 
 | Call | p50 | p90 / p99 | Notes |
 |---|---|---|---|
@@ -72,10 +85,11 @@ never logged. The gate acts only on these endpoints:
 | `GATE_RESERVE` | `40` | FLOP kept free so the signer never fences on fees |
 | `GATE_STATIC_OFFER_FLOOR` | `16` | must equal `SESSION_OFFER_MIN_ESCROW_FLOP` in the worker env |
 | `GATE_QUOTE_EVIDENCE` | `1.3057` | up-front quote per evidence registration at multiplier 1 (the free balance must hold it); `GATE_FEE_UNIT` is read as a fallback |
-| `GATE_UNIT_EVIDENCE` | `0.0019` | evidence fee charged after the refund, per multiplier unit (p99) |
-| `GATE_UNIT_SETTLE` | `0.0183` | `settle` fee per multiplier unit (p90) |
-| `GATE_UNIT_TOPLOC` | `0.0024` | `submitToplocEvidence` fee per multiplier unit (p90) |
-| `GATE_UNIT_ACK` | `0.0040` | `forceAck` fee per multiplier unit, counted for every session |
+| `GATE_FIX_EVIDENCE`, `GATE_UNIT_EVIDENCE` | `0.45`, `0.016` | evidence fee per registration: FLOP plus FLOP per multiplier unit |
+| `GATE_FIX_SETTLE`, `GATE_UNIT_SETTLE` | `0.25`, `0.006` | `settle` fee |
+| `GATE_FIX_TOPLOC`, `GATE_UNIT_TOPLOC` | `0.08`, `0.003` | `submitToplocEvidence` fee |
+| `GATE_FIX_ACK`, `GATE_UNIT_ACK` | `0.05`, `0.005` | `forceAck` fee, counted for every session |
+| | | defaults are for runtime 1014049; for 1014047 set every `FIX` to `0` and the units to 0.0019, 0.0183, 0.0024, 0.0040 |
 | `GATE_PAYOUT` | `0.85` | miner share of the escrow at settlement |
 | `GATE_OVERHEAD` | `0.05` | base and length fees per session, FLOP (not multiplier-scaled) |
 | `GATE_STALE_MS` | `60000` | no new head for this long → treated as no chain view |
