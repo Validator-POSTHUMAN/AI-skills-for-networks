@@ -105,6 +105,26 @@ Rules:
   a replacement host, prove the old one is stopped: `systemctl is-active neard`
   and `pgrep -a neard`.
 
+## Post-Quantum Pool Owner Rotation
+
+- Resolve the owner with the pool contract's `get_owner_id` and inspect
+  finalized access keys on the verified network. Classify `ml-dsa-65-hash:`
+  Full Access alongside any classical Full Access keys; never infer migration
+  from a missing third-party badge or conflate owner and consensus keys.
+- Rehearse with near-cli-rs 0.31.1 or newer on a disposable faucet-funded
+  testnet account, using testnet-only credentials. Add an ML-DSA-65 key,
+  explicitly sign with its key file, restore a protected copy with the original
+  unavailable, and sign again. Require finalized success and ML-DSA-65 signer
+  evidence for both transactions. No testnet validator is required.
+- For mainnet, keep signing on the operator workstation and require explicit
+  authorization for add and revoke separately. Verify custody compatibility,
+  encrypted offline recovery and integration dependencies. Do not export
+  hardware seeds into software, use a classical signer fallback as proof, or
+  delete the last proven recovery path. Leave required scoped keys untouched.
+- Verify finalized permissions after revocation. Never change the staking key,
+  restart neard, or request private material for account-key rotation.
+  Reference: [NEAR Node Ops](https://hub.posthuman.digital/node-ops/near).
+
 ## Health Check Sequence
 
 Script requirements: the machine that runs the script needs `bash`, `jq` and `ssh` for `--host`; on the target node it calls `curl`, `systemctl` and `journalctl`. With `--local` the node itself needs both sets.
