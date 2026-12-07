@@ -1,19 +1,26 @@
 // FLOP miner dynamic escrow gate: a small HTTP proxy in front of the miner worker's session port.
 //
-// Why: every session costs the miner (1 + turns) × computeChannel.registerSessionEvidence, and each of
-// those costs about FEE_UNIT × TransactionPayment.NextFeeMultiplier FLOP (1.3057 × multiplier, measured
-// on Testnet in December 2026). Settlement pays the miner 85% of the escrow. The multiplier moved between
-// about 3 and 23 within a day, so a fixed floor such as 3.5 FLOP loses about 5–57 FLOP per session. The worker
-// itself only knows a static offer floor (SESSION_OFFER_MIN_ESCROW_FLOP).
+// Why: a session costs the miner settle + TOPLOC evidence + (on a force open) forceAck + (1 + turns) ×
+// registerSessionEvidence. All of these are weight fees, so each costs about UNIT × NextFeeMultiplier FLOP.
+// Since runtime 1014047 (4 December 2026) registerSessionEvidence is quoted up front at 1.3057 × multiplier
+// but refunded to the weight used (a few thousandths × multiplier); the free balance must still hold the full
+// quote at submission, or the call fails with `1010 Inability to pay some fees` and the signer fences.
+// Settlement pays the miner 85% of the escrow. The worker itself only knows a static offer floor.
+//
+// Per-unit fees (FLOP per multiplier unit, measured on Testnet blocks 4–6 Dec 2026, multiplier 109–1026):
+// settle 0.0178 p50 / 0.0183 p90, TOPLOC 0.0022 / 0.0024, forceAck 0.0040, evidence after refund 0.0004 p50 /
+// 0.0019 p99. Defaults use the p90/p99 values. Re-measure after a runtime upgrade (tools/fee-ratios.mjs).
 //
 // What it does. Everything is piped through unchanged (streaming, headers intact, bodies never logged),
 // except:
 //   POST /session/open   reads the channel on chain (escrow, sla.maxTurns). Budget = how many evidence
-//                        registrations PAYOUT × escrow pays for at the pricing multiplier. Answers 402 when
-//                        the budget does not cover the open record plus one turn, or when the free balance,
-//                        minus the fees still owed by admitted sessions, would fall below RESERVE.
+//                        registrations PAYOUT × escrow pays for after the session's fixed fees, at the
+//                        pricing multiplier. Answers 402 when the budget does not cover the open record plus
+//                        one turn; 503 when the free balance, minus the fees still owed by admitted sessions
+//                        and RESERVE, cannot hold the up-front evidence quote or one more turn.
 //   POST /session/turn   answers 402 once a channel has used its turn budget.
-//   POST /session/offer  answers 503 while the dynamic floor is above the worker's static offer floor.
+//   POST /session/offer  answers 503 while the dynamic floor is above the worker's static offer floor, or
+//                        while the free balance cannot hold the up-front evidence quote.
 //   POST /session/close  passed through; the session stops counting against the reserve.
 // Pricing multiplier = max(current × MARGIN, highest multiplier of the last PEAK_BLOCKS blocks).
 // GATE_MODE=observe logs "would_refuse" and passes everything; GATE_MODE=enforce refuses.
@@ -33,10 +40,22 @@ const UPSTREAM = new URL(E.GATE_UPSTREAM);
 const RPC = E.GATE_RPC;
 const MINER = E.GATE_MINER;
 const PORT = Number(E.GATE_PORT || 8645);
-const FEE_UNIT = Number(E.GATE_FEE_UNIT || 1.3057);     // FLOP per evidence registration at multiplier 1
+// Fees per call = FIX (FLOP, independent of the multiplier) + UNIT × NextFeeMultiplier.
+// Defaults: runtime 1014049 (7 Dec 2026, capped multiplier, ≤ ~100), fitted on every miner call of its first
+// ~2,300 blocks (tools/fee-ratios-1014049.mjs, tools/evidence-quote.mjs), rounded up. For 1014047 set the FIX_* to 0
+// and the UNIT_* to its values (evidence 0.0019, settle 0.0183, toploc 0.0024, ack 0.0040).
+const QUOTE_EVIDENCE = Number(E.GATE_QUOTE_EVIDENCE || E.GATE_FEE_UNIT || 1.3057); // up-front quote the free balance must hold (1014047 weight; kept as the safe bound)
+const UNIT_EVIDENCE = Number(E.GATE_UNIT_EVIDENCE ?? 0.016);  // per registration (runtime cap 0.012 × mult for our own untipped registrations)
+const FIX_EVIDENCE = Number(E.GATE_FIX_EVIDENCE ?? 0.45);
+const UNIT_SETTLE = Number(E.GATE_UNIT_SETTLE ?? 0.006);      // settle, not refunded
+const FIX_SETTLE = Number(E.GATE_FIX_SETTLE ?? 0.25);
+const UNIT_TOPLOC = Number(E.GATE_UNIT_TOPLOC ?? 0.003);      // submitToplocEvidence
+const FIX_TOPLOC = Number(E.GATE_FIX_TOPLOC ?? 0.08);
+const UNIT_ACK = Number(E.GATE_UNIT_ACK ?? 0.005);            // forceAck, counted for every session
+const FIX_ACK = Number(E.GATE_FIX_ACK ?? 0.05);
 const MARGIN = Number(E.GATE_MARGIN || 1.5);
 const PAYOUT = Number(E.GATE_PAYOUT || 0.85);
-const OVERHEAD = Number(E.GATE_OVERHEAD || 0.25);       // open/TOPLOC/settle tx fees per session, FLOP
+const OVERHEAD = Number(E.GATE_OVERHEAD || 0.05);       // base and length fees per session, FLOP (not multiplier-scaled)
 const RESERVE = Number(E.GATE_RESERVE || 40);           // FLOP kept free so the signer never fences on fees
 const PEAK_BLOCKS = Number(E.GATE_PEAK_BLOCKS || 1200); // ≈ a session's max duration at ~1 s blocks
 const STATIC_FLOOR = Number(E.GATE_STATIC_OFFER_FLOOR || 16);
@@ -84,10 +103,12 @@ async function connect() {
 const fresh = () => mult != null && Date.now() - headAt < STALE_MS;
 const peak = () => peaks.reduce((x, [, m]) => Math.max(x, m), 0);
 const pricingMult = () => (mult == null ? null : Math.max(mult * MARGIN, peak()));
-const regCost = () => FEE_UNIT * pricingMult();
-// Smallest escrow that pays for open + 1 turn at the pricing multiplier.
-const dynamicFloor = () => (2 * regCost() + OVERHEAD) / PAYOUT;
-const budgetRegs = (escrow) => Math.floor((PAYOUT * escrow - OVERHEAD) / regCost());
+const regCost = () => FIX_EVIDENCE + UNIT_EVIDENCE * pricingMult();                    // one evidence registration
+const fixedCost = () => FIX_SETTLE + FIX_TOPLOC + FIX_ACK + (UNIT_SETTLE + UNIT_TOPLOC + UNIT_ACK) * pricingMult() + OVERHEAD; // per session, whatever its turns
+const quote = () => QUOTE_EVIDENCE * pricingMult();                                    // must be free at each submission
+// Smallest escrow that pays for the session's fixed fees plus open + 1 turn at the pricing multiplier.
+const dynamicFloor = () => (fixedCost() + 2 * regCost()) / PAYOUT;
+const budgetRegs = (escrow) => Math.floor((PAYOUT * escrow - fixedCost()) / regCost());
 
 // ---- sessions (persisted so a restart keeps the owed-fee reserve) --------------------------------
 // Entries are written when a decision admits a request and undone if the worker does not accept it,
@@ -100,11 +121,14 @@ function prune() {
   const now = Date.now();
   for (const [k, s] of Object.entries(sessions)) if (s.closed || now > s.expires) delete sessions[k];
 }
-// Registrations still owed: the session record plus turns not yet served, for every live session.
+// Fees still owed by live sessions: each one's fixed fees, its session record and its turns not yet served.
 function owedRegs() {
   prune();
   return Object.values(sessions).reduce((x, s) => x + 1 + Math.max(0, s.allowedTurns - s.turns), 0);
 }
+const owedFlop = () => owedRegs() * regCost() + Object.keys(sessions).length * fixedCost();
+// FLOP left for new work once owed fees and RESERVE are set aside and the up-front quote can still be held.
+const headroom = () => (free == null ? Infinity : free - owedFlop() - RESERVE - quote());
 
 async function readChannel(id) {
   const c = await withTimeout(api.query.computeChannel.channels(id), CHAIN_TIMEOUT_MS);
@@ -125,15 +149,15 @@ async function decideOpen(id) {
   try { ch = await readChannel(id); } catch (e) { return { pass: true, why: String(e.message) === 'chain_timeout' ? 'chain_timeout' : 'channel_unreadable', id: id.slice(0, 18) }; }
   if (!ch) return { pass: true, why: 'channel_unreadable', id: id.slice(0, 18) };
   if (sessions[id] && !sessions[id].closed) return { pass: true, why: 'already_admitted', id: id.slice(0, 18) };
-  const cost = regCost();
-  const owedFlop = owedRegs() * cost;
+  const room = headroom();
   const turnsPaid = Math.max(0, budgetRegs(ch.escrow) - 1);
-  // Turns the reserve can still carry after the sessions already admitted.
-  const turnsAffordable = free == null ? Infinity : Math.floor((free - owedFlop - OVERHEAD - RESERVE) / cost) - 1;
+  // Turns the balance can still carry after the sessions already admitted, the reserve and the up-front quote.
+  const turnsAffordable = room === Infinity ? Infinity : Math.floor((room - fixedCost()) / regCost()) - 1;
   const allowedTurns = Math.min(ch.maxTurns, turnsPaid, turnsAffordable);
   const base = { id: id.slice(0, 18), escrow: ch.escrow, maxTurns: ch.maxTurns, chState: ch.state, mult, pricing: +pricingMult().toFixed(3),
-    floor: +dynamicFloor().toFixed(2), turnsPaid, allowedTurns: Math.max(0, allowedTurns), free, owed: +owedFlop.toFixed(2), active: Object.keys(sessions).length };
+    floor: +dynamicFloor().toFixed(2), quote: +quote().toFixed(2), turnsPaid, allowedTurns: Math.max(0, allowedTurns), free, owed: +owedFlop().toFixed(2), active: Object.keys(sessions).length };
   if (turnsPaid < 1) return { pass: false, code: 402, why: 'escrow_below_dynamic_floor', ...base };
+  if (room < 0) return { pass: false, code: 503, why: 'fee_float', ...base };
   if (allowedTurns < 1) return { pass: false, code: 503, why: 'fee_reserve', ...base };
   sessions[id] = { at: Date.now(), expires: Date.now() + ch.maxDuration * 1000 + TTL_GRACE_MS, allowedTurns, turns: 0 };
   save();
@@ -149,14 +173,17 @@ function decideTurn(id) {
 function decideOffer() {
   if (!api || !fresh()) return { pass: true, why: 'no_chain_view' };
   const floor = dynamicFloor();
-  const base = { mult, pricing: +pricingMult().toFixed(3), floor: +floor.toFixed(2), staticFloor: STATIC_FLOOR, free };
+  const room = headroom();
+  const base = { mult, pricing: +pricingMult().toFixed(3), floor: +floor.toFixed(2), quote: +quote().toFixed(2), staticFloor: STATIC_FLOOR, free };
   if (floor > STATIC_FLOOR) return { pass: false, code: 503, why: 'fees_above_offer_floor', ...base };
-  if (free != null && free - owedRegs() * regCost() - 2 * regCost() - OVERHEAD < RESERVE) return { pass: false, code: 503, why: 'fee_reserve', ...base };
+  if (room < 0) return { pass: false, code: 503, why: 'fee_float', ...base };
+  if (room < fixedCost() + 2 * regCost()) return { pass: false, code: 503, why: 'fee_reserve', ...base };
   return { pass: true, why: 'ok', ...base };
 }
 const MESSAGES = {
   escrow_below_dynamic_floor: (d) => `escrow too low for current network fees: open with at least ${d.floor} FLOP`,
   fee_reserve: () => 'miner is at its fee reserve; retry later',
+  fee_float: () => 'miner cannot hold the up-front evidence fee at current network fees; retry later',
   turn_budget_used: () => 'turn budget for this escrow is used; close and settle the session',
   fees_above_offer_floor: () => "offer withheld: network fees are above this miner's offer floor; retry later",
 };
@@ -215,10 +242,10 @@ server.headersTimeout = 70_000;
 server.requestTimeout = 0; // turns stream for minutes
 
 // Listen first: the miner stays reachable even while the RPC is down (decisions then pass).
-server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, feeUnit: FEE_UNIT, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR }));
+server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR }));
 connect().catch((e) => log({ ev: 'chain_connect_error', err: String(e.message || e).slice(0, 200) }));
 setInterval(() => {
   prune(); save();
   log({ ev: 'status', head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
-    free, active: Object.keys(sessions).length, owed: mult == null ? null : +(owedRegs() * regCost()).toFixed(2) });
+    quote: mult == null ? null : +quote().toFixed(2), free, active: Object.keys(sessions).length, owed: mult == null ? null : +owedFlop().toFixed(2) });
 }, 300_000);
