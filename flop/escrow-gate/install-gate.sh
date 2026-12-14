@@ -41,7 +41,14 @@ GATE_MODE="observe"                              # start with observe; switch to
 OFFER_FLOOR="16"                                 # static floor the worker signs into offers
 # --------------------------------------------------------------------------------------------------
 
-APPLY=0; [ "${1:-}" = "--apply" ] && APPLY=1
+APPLY=0
+for option in "$@"; do
+  case "$option" in
+    --posthuman-profile) OFFER_FLOOR=10 ;;
+    --apply) APPLY=1 ;;
+    *) echo "Unknown option: $option" >&2; exit 2 ;;
+  esac
+done
 log(){ echo "[$(date +%T)] $*"; }
 for v in MINER_ADDRESS PUBLIC_URL COMPOSE_DIR WORKER_CONTAINER WORKER_NETWORK GATE_RPC; do
   [ -n "${!v}" ] || { echo "set $v at the top of this script"; exit 2; }
@@ -111,6 +118,10 @@ PY
 $C config --quiet || die "compose config invalid"
 got=$($C config --format json | jq -c "[.services.$WORKER_SERVICE.ports[]|\"\(.host_ip):\(.published)->\(.target)\"]")
 [ "$got" = "[\"127.0.0.1:$WORKER_NEW_PORT->$WORKER_PORT\"]" ] || die "worker ports would be $got"
+
+$C config --format json | jq -e --arg svc "$WORKER_SERVICE" --arg floor "$OFFER_FLOOR" \
+  '.services[$svc].environment.SESSION_OFFER_MIN_ESCROW_FLOP == $floor' >/dev/null ||
+  die "worker floor differs from gate floor. Review Compose overrides before proceeding"
 
 log "4 recreate worker, start gate"
 WORKER_MOVED=1
