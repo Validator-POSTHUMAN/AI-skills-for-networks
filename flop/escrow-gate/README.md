@@ -127,3 +127,7 @@ The tunnel needs no change; it targets the same port.
 - The turn budget is tracked by the gate. Turns that reach the worker without the gate (for example, another proxy) are not counted.
 - While there is no fresh chain view the gate fails open and passes everything (see Fail-open).
 - The gate does not know the escrow before `/session/open`. A force-open that the gate refuses still cost the agent its open fee, and it raises your `failedAcks` counter.
+
+## POSTHUMAN worker profile
+
+For a **new gate**, set the site-specific fields first. Run `bash install-gate.sh --posthuman-profile` for preflight and repeat with `--apply` only during maintenance. This selects a floor of 10 test FLOP instead of the template's 16. The installer checks the effective worker floor before recreating it. Worker fee and DA options belong to the [miner kit](../miner-kit/). For an existing gate update its deployment configuration directly, retaining state and network settings. Check its fee model and balance before enabling enforcement.

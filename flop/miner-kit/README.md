@@ -4,10 +4,43 @@ Prepares a GPU host for a FLOP Testnet miner with one command, from FLOP's offic
 
 ```sh
 curl -fsSL https://hub.posthuman.digital/flop/miner.sh | sudo bash -s -- \
-  --host miner.example.com --model qwen3-4b --tunnel --rpc-network flop-testnet-rpc
+  --host miner.example.com --model qwen3-4b --tunnel --rpc-network flop-testnet-rpc --posthuman-profile
 ```
 
 The hub URL serves this directory's `install.sh`. It runs as root and installs into `/opt/flop-miner`, the path FLOP's pack and its scripts expect. The pack and every model file are pinned by SHA-256 in the script. The images are pinned by version and digest as FLOP's `releases.json` lists them at install time.
+
+### POSTHUMAN worker profile
+
+The command above opts in to settings tested on a Qwen3-4B worker v0.1.712. Omit `--posthuman-profile` to keep the pack defaults. Check support in your worker build, especially custom forks. This choice can increase fee spending and the minimum deposit clients need.
+
+| Worker setting | Value | Effect |
+| --- | --- | --- |
+| `SESSION_OFFER_MIN_ESCROW_FLOP` | `10` | Minimum escrow in test FLOP |
+| `SESSION_OFFER_MAX_FEE_MULTIPLIER` | `100` | Maximum fee multiplier for publishing offers, in multiples of the base fee |
+| `SESSION_DA_TIMEOUT_MS` | `300000` | 300 seconds for DA operations that honor this timeout |
+
+The kit writes these values under `services.worker.environment` in `docker-compose.local.yml`. Use the generated `./compose.sh` wrapper to include this file. An external POSTHUMAN escrow gate needs `GATE_STATIC_OFFER_FLOOR=10` too. For a new gate pass `--posthuman-profile` to its installer during both preflight and installation. The miner kit does not install a gate. A dynamic fee estimate above the floor can still block offers. A longer timeout can hold a slot longer and does not extend the channel deadline or resolve HTTP 429.
+
+**Existing miners.** Image upgrades preserve custom settings. Do not rerun the new-host installer on a working miner. Preview the exact override without root access or host changes:
+
+```sh
+curl -fsSL https://hub.posthuman.digital/flop/miner.sh | bash -s -- --print-profile
+```
+
+1. Compare the three keys with your current worker. Back up the active override and any gate configuration. Pause new admissions and check outstanding offers, channels, reservations, pending settlements and signer readiness. Wait for a quiet maintenance window.
+2. Merge the three keys into the existing worker environment, keeping network, ports and DNS settings. Align any separate gate floor using its own deployment tooling. Never replace the whole override with the preview.
+3. For kit installations with the local override already included in `compose.sh`, run the following from the miner directory in a root shell. Check that all three values appear before recreating the worker. For other installations use the original Compose project and file list with the override included last.
+
+```sh
+./compose.sh config --format json | jq '.services.worker.environment | {SESSION_OFFER_MIN_ESCROW_FLOP, SESSION_OFFER_MAX_FEE_MULTIPLIER, SESSION_DA_TIMEOUT_MS}'
+```
+
+```sh
+./compose.sh up -d --no-deps --pull never worker
+```
+
+4. Check signer readiness, RPC freshness, the gate floor and signed endpoint readiness before resuming. Verify offer visibility in Mailbox. Track changes in `feeBlocked`, `capacityBlocked`, DA timeouts, fees and finalized `Settled.aggregate_gn` per hour. Capacity refusals call for a review of slot usage.
+5. To roll back, pause admissions, drain again, restore both configurations and recreate only the affected services with their previous images. Verify readiness before resuming. Keep data volumes and keys intact.
 
 ## Before you start
 

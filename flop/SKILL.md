@@ -307,3 +307,7 @@ State:
 - any action taken and the residual risk.
 
 Never include key material, tokens, `miner.env` contents or private host details in a public report.
+
+## Optional miner profile
+
+Review [worker setup and rollback](miner-kit/README.md#posthuman-worker-profile) before selecting `--posthuman-profile`. Check the operator's fee budget, worker support and any separate gate floor. Preview using `bash miner-kit/install.sh --print-profile`. Preserve existing operator choices on image upgrades.

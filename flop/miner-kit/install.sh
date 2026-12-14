@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FLOP Testnet miner preparation (miner-kit 1.0, POSTHUMAN). Prepares a host from FLOP's official miner pack and stops
+# FLOP Testnet miner preparation (miner-kit 1.1, POSTHUMAN). Prepares a host from FLOP's official miner pack and stops
 # before anything that signs. Everything runs inside main(), called on the last line, so a truncated
 # `curl | bash` download executes nothing.
 set -euo pipefail
@@ -9,8 +9,11 @@ usage() {
 FLOP Testnet miner preparation (POSTHUMAN)
 
   curl -fsSL https://hub.posthuman.digital/flop/miner.sh | sudo bash -s -- \
-    --host miner.example.com --model qwen3-4b [--tunnel] [--rpc-network flop-testnet-rpc] [--start-backend]
+    --host miner.example.com --model qwen3-4b [--tunnel] [--rpc-network flop-testnet-rpc] [--start-backend] [--posthuman-profile]
 
+  --posthuman-profile  opt in to 10 test FLOP minimum escrow, 100x fee multiplier ceiling and 300s DA timeout.
+                       May increase fees. Match the floor on a separate gate before serving traffic.
+  --print-profile  print worker Compose YAML only, without installation or root access.
   --host           public DNS name of the session endpoint (required)
   --model          qwen3-4b (verified on a 24 GB card) or qwen3-8b (needs more than 24 GB, flop-labs/network#1492)
   --project        Docker Compose project name (default flop-miner-01)
@@ -91,7 +94,21 @@ ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  ./vocab.json" 
   esac
 }
 
+profile_env() {
+  cat <<'PROFILE'
+      SESSION_OFFER_MIN_ESCROW_FLOP: "10"
+      SESSION_OFFER_MAX_FEE_MULTIPLIER: "100"
+      SESSION_DA_TIMEOUT_MS: "300000"
+PROFILE
+}
+
 main() {
+  if [ "$#" = 1 ] && [ "$1" = --print-profile ]; then
+    printf 'services:\n  worker:\n    environment:\n'
+    profile_env
+    return
+  fi
+  local PROFILE_ENABLED=0
   local DIR="/opt/flop-miner"
   local HOST="" MODEL="" PROJECT="flop-miner-01" TUNNEL=0 RPC_NET="" RPC_ALIAS="flop-testnet-rpc"
   local MODEL_DIR="" START_BACKEND=0
@@ -105,6 +122,7 @@ main() {
       --rpc-network) RPC_NET="${2:-}"; shift 2 ;;
       --rpc-alias) RPC_ALIAS="${2:-}"; shift 2 ;;
       --model-dir) MODEL_DIR="${2:-}"; shift 2 ;;
+      --posthuman-profile) PROFILE_ENABLED=1; shift ;;
       --start-backend) START_BACKEND=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option $1 (see --help)" ;;
@@ -259,12 +277,16 @@ PY
   local ipv4first=0
   rm -f "$DIR/docker-compose.local.yml"   # written fresh below, so a resume never keeps an old network
   [ -n "$(ip -6 route show default 2>/dev/null || true)" ] || ipv4first=1
-  if [ -n "$RPC_NET" ] || [ "$ipv4first" = 1 ]; then
+  if [ -n "$RPC_NET" ] || [ "$ipv4first" = 1 ] || [ "$PROFILE_ENABLED" = 1 ]; then
     ( umask 022
       echo "# Written by the POSTHUMAN miner kit."
       echo "services:"
       echo "  worker:"
-      if [ "$ipv4first" = 1 ]; then printf '    environment:\n      NODE_OPTIONS: "--dns-result-order=ipv4first"\n'; fi
+      if [ "$ipv4first" = 1 ] || [ "$PROFILE_ENABLED" = 1 ]; then
+        echo "    environment:"
+        if [ "$ipv4first" = 1 ]; then echo '      NODE_OPTIONS: "--dns-result-order=ipv4first"'; fi
+        if [ "$PROFILE_ENABLED" = 1 ]; then profile_env; fi
+      fi
       if [ -n "$RPC_NET" ]; then
         printf '    networks: [default, flop-rpc]\nnetworks:\n  flop-rpc:\n    name: %s\n    external: true\n' "$RPC_NET"
       fi
@@ -303,6 +325,12 @@ open(path, "w").write("\n".join(lines) + "\n")
 PY
   echo "ok  decode policy $(sed -n 's/^DECODE_POLICY_HASH=//p' "$DIR/miner.env") (allowlisted on chain)"
   "$DIR/compose.sh" config --quiet || die "the Compose configuration is invalid"
+  if [ "$PROFILE_ENABLED" = 1 ]; then
+    "$DIR/compose.sh" config --format json | jq -e '.services.worker.environment |
+      .SESSION_OFFER_MIN_ESCROW_FLOP == "10" and .SESSION_OFFER_MAX_FEE_MULTIPLIER == "100" and
+      .SESSION_DA_TIMEOUT_MS == "300000"' >/dev/null || die "worker profile mismatch"
+    echo "POSTHUMAN profile: 10 test FLOP floor, 100x fee ceiling, 300s DA. Check gate floor and fee budget."
+  fi
   echo "ok  $DIR/compose.sh ($files)"
 
   # optional: the backend alone, which signs nothing
