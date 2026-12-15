@@ -22,12 +22,12 @@ valoper, or consensus-address input.
 
 ## Skills
 
-The repository contains **32 skills: 24 network-specific skills and 8 generic
+The repository contains **33 skills: 25 network-specific skills and 8 generic
 operations skills**. Every published `SKILL.md` is linked below.
 
 | Browse | Coverage |
 | --- | --- |
-| [Network skills](#network-skills) | Validators, full/RPC nodes, indexers, miners, and sidecars across 24 network-specific packages |
+| [Network skills](#network-skills) | Validators, full/RPC nodes, indexers, miners, and sidecars across 25 network-specific packages |
 | [Generic operations](#generic-operations) | Onboarding, upgrades, incidents, migration, snapshots, exit, service maintenance, and port audits |
 | [Machine-readable catalog](catalog.json) | Skill IDs, installation slugs, categories, paths, and descriptions |
 | [Read-only MCP server](mcp-server/README.md) | Programmatic skill discovery; metadata-only by default |
@@ -92,6 +92,7 @@ operations skills**. Every published `SKILL.md` is linked below.
 - [Fuel](fuel/SKILL.md) — Fuel Ignition fuel-core full-node and GraphQL
   operations plus Fuel Sequencer node, validator, sidecar, bridge, upgrade,
   snapshot, and Sway/forc workflows.
+- [GenLayer Clarke](genlayer/SKILL.md) — full nodes, GenVM, vesting registration, signer checks and telemetry.
 - [JunoClaw](junoclaw/SKILL.md) — Threshold-share validator onboarding,
   coordinated cutovers, certified state sync, and separate finality and seat
   participation checks, with on-demand runbooks, a synthetic inventory, report
