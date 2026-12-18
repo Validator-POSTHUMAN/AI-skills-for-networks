@@ -8,6 +8,8 @@ metadata:
 
 # FLOP miner operations
 
+For validator production, daily reports and inference fee claims, see [FLOP validator rewards](validator-rewards/SKILL.md).
+
 Use this skill for a FLOP miner on **FLOP Testnet** (the Testnet miner pack, allowlisted operators). The public Devnet path it was first written for is retired; the rules below were re-checked on Testnet in November–December 2026. It covers:
 - install and preflight;
 - sponsorship and registration;
