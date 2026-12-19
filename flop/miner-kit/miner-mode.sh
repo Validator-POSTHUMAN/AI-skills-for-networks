@@ -185,18 +185,23 @@ GI=$("${C[@]}" ps -a -q gpu-inventory 2>/dev/null || true)
 gi_state(){ if [ -n "$GI" ]; then docker inspect "$GI" --format '{{.State.FinishedAt}}'; else echo none; fi; }
 hashes(){ "${C[@]}" config --hash '*' 2>/dev/null | grep -v -E '^worker ' | sort; }
 
-DRAINED=0; EDITED=0; GATE_SWITCHED=0; OLD_PRICE=""
+DRAINED=0; EDITED=0; GATE_SWITCHED=0; OLD_PRICE=""; RECREATING=0
 undrain(){ if [ "$DRAINED" = 1 ]; then as_owner rm -f "$DRAIN"; log "drain switch removed"; fi; DRAINED=0; return 0; }
 on_exit(){
-  local rc=$?
+  local rc=$? msg=""
+  trap '' PIPE; set +e   # a closed log pipe (Ctrl-C through tee) must not stop the restore
   if [ "$EDITED" = 1 ]; then
-    cp -p "$OVR.bak-pre-mode-$TS" "$OVR"; log "override restored ($OVR); worker untouched"
+    cp -p "$OVR.bak-pre-mode-$TS" "$OVR"; msg="override restored ($OVR)"
     if [ "$GATE_SWITCHED" = 1 ]; then
       if [ -n "$OLD_PRICE" ]; then printf '%s\n' "$OLD_PRICE" | put_file price-mode.json; else as_owner rm -f "$PRICE"; fi
-      log "gate price file restored"
+      msg="$msg; gate price file restored"
     fi
+    if [ "$RECREATING" = 1 ]; then "${C[@]}" up -d --no-deps --pull never worker >/dev/null 2>&1; msg="$msg; worker recreated with the old settings"
+    else msg="$msg; worker untouched"; fi
   fi
-  undrain; exit $rc
+  [ "$DRAINED" = 1 ] && as_owner rm -f "$DRAIN" && msg="${msg:+$msg; }drain switch removed"; DRAINED=0
+  [ -n "$msg" ] && log "$msg"
+  exit $rc
 }
 trap on_exit EXIT; trap 'exit 130' INT TERM HUP
 
@@ -241,8 +246,9 @@ log "compose config OK, only the worker changes"
 
 quiet_window || exit 1
 if [ "$LOWER" = 1 ] && [ -n "$GSTATE" ]; then GATE_SWITCHED=1; switch_gate || exit 1; fi
+RECREATING=1
 "${C[@]}" up -d --no-deps --pull never worker || { log "worker recreate failed"; exit 1; }
-EDITED=0   # from here the new mode stands; no automatic restore
+EDITED=0; RECREATING=0   # from here the new mode stands; no automatic restore
 W=$("${C[@]}" ps -q worker)
 for i in $(seq 1 12); do [ "$(fence_clear)" = clear ] && break; sleep 10; done
 undrain
