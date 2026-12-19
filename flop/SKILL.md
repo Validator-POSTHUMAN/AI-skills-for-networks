@@ -279,6 +279,11 @@ Measured on Testnet in December 2026, worker 0.1.544:
 - **Read the live multiplier.**
   - With `@polkadot/api`: `api.query.transactionPayment.nextFeeMultiplier()` (FixedU128, divide by 10^18).
   - Re-measure the 1.3057 constant after a runtime upgrade, using `payment.queryFeeDetails` on one of your own `registerSessionEvidence` extrinsics.
+- **Price modes (19 Dec 2026, worker 0.1.712, runtime 1014049, multiplier capped at 100).** Volume, not price per session, is what the busiest miners optimise:
+  - they ran 32 session slots (our miner ran 16, and 266 of 337 scheduled offers were skipped as `capacityBlocked`);
+  - they accepted escrows from 0.11 to 50 FLOP; the cheap sessions lose fees, the 20–50 FLOP ones pay for them;
+  - the worker has its own fee floor, `ceil(SESSION_OFFER_BASE_MINER_FEES_FLOP × multiplier) × SESSION_OFFER_FEE_COVERAGE_MULTIPLE` (defaults 0.05 and 2, so 10 FLOP at multiplier 100), on top of `SESSION_OFFER_MIN_ESCROW_FLOP`; `SESSION_OFFER_BASE_MINER_FEES_FLOP=0` turns it off.
+  - The [miner kit](miner-kit/README.md) has four modes (aggressive, cautious, profit, greedy) and `miner-mode.sh` to switch worker and [gate](escrow-gate/README.md) together; the gate's `GATE_SUBSIDY_FLOP` is the loss per session you accept, and it turns itself off below `GATE_SUBSIDY_MIN_FREE`.
 - **Fee top-ups.** Sponsored miners whose fee grant ran out asked for operating-fee top-ups with an `access:` issue in flop-labs/network. On 2 December 2026 FLOP sent 1,000 FLOP to many such miners in one batch. Fix the escrow floor before asking, or the top-up drains the same way.
 - **No self-traffic.** Do not send traffic to your own miner to make it look busy. It earns nothing and pays the full evidence fees.
 - **Force-opens.**
