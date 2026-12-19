@@ -53,7 +53,7 @@ const UNIT_TOPLOC = Number(E.GATE_UNIT_TOPLOC ?? 0.003);      // submitToplocEvi
 const FIX_TOPLOC = Number(E.GATE_FIX_TOPLOC ?? 0.08);
 const UNIT_ACK = Number(E.GATE_UNIT_ACK ?? 0.005);            // forceAck, counted for every session
 const FIX_ACK = Number(E.GATE_FIX_ACK ?? 0.05);
-const MARGIN = Number(E.GATE_MARGIN || 1.5);
+const MARGIN = Number(E.GATE_MARGIN || 1.25); // runtime 1014049 caps the multiplier at 100, so 1.25 x mult already covers it
 const PAYOUT = Number(E.GATE_PAYOUT || 0.85);
 const OVERHEAD = Number(E.GATE_OVERHEAD || 0.05);       // base and length fees per session, FLOP (not multiplier-scaled)
 const RESERVE = Number(E.GATE_RESERVE || 40);           // FLOP kept free so the signer never fences on fees
@@ -65,8 +65,12 @@ const STATIC_FLOOR = Number(E.GATE_STATIC_OFFER_FLOOR || 16);
 // The price file (GATE_PRICE_FILE, default <state dir>/price-mode.json) overrides these three settings and is
 // re-read whenever it changes, so a mode switch needs no restart:
 //   {"name":"profit","subsidy":0,"subsidyMinFree":30000,"staticFloor":8.5}
-const SUBSIDY = Number(E.GATE_SUBSIDY_FLOP || 0);
-const SUBSIDY_MIN_FREE = Number(E.GATE_SUBSIDY_MIN_FREE || 30000);
+const envNum = (k, d) => { const v = E[k] === undefined || E[k] === '' ? d : Number(E[k]); if (!Number.isFinite(v) || v < 0) { console.error(`${k} must be a non-negative number`); process.exit(2); } return v; };
+const SUBSIDY = envNum('GATE_SUBSIDY_FLOP', 0);
+const SUBSIDY_MIN_FREE = envNum('GATE_SUBSIDY_MIN_FREE', 30000);
+const MAX_SUBSIDY = 50;                                  // sanity bound for env and file values (FLOP per session)
+if (SUBSIDY > MAX_SUBSIDY) { console.error(`GATE_SUBSIDY_FLOP above ${MAX_SUBSIDY}`); process.exit(2); }
+const DRAIN_MAX_AGE_MS = Number(E.GATE_DRAIN_MAX_AGE_MS || 7_200_000); // a drain file older than this is ignored (left by a crash)
 const STALE_MS = Number(E.GATE_STALE_MS || 60_000);     // no new head for this long → no chain view
 const CHAIN_TIMEOUT_MS = Number(E.GATE_CHAIN_TIMEOUT_MS || 3_000);
 const TTL_GRACE_MS = Number(E.GATE_TTL_GRACE_MS || 300_000); // kept after sla.maxDuration
@@ -88,7 +92,8 @@ function priceNow() {
   priceSeen = st.mtimeMs;
   try {
     const j = JSON.parse(fs.readFileSync(PRICE_FILE, 'utf8'));
-    const n = (k) => { const v = Number(j[k] ?? ENV_PRICE[k]); if (!Number.isFinite(v) || v < 0) throw new Error(`bad ${k}`); return v; };
+    const n = (k) => { const v = Number(j[k] ?? ENV_PRICE[k]); if (typeof (j[k] ?? 0) !== 'number' || !Number.isFinite(v) || v < 0) throw new Error(`bad ${k}`); return v; };
+    if (n('subsidy') > MAX_SUBSIDY) throw new Error(`subsidy above ${MAX_SUBSIDY}`);
     price = { name: String(j.name || 'file').slice(0, 32), subsidy: n('subsidy'), subsidyMinFree: n('subsidyMinFree'), staticFloor: n('staticFloor') };
     log({ ev: 'price_mode', ...price, source: 'file' });
   } catch (e) { log({ ev: 'price_mode_error', err: String(e.message).slice(0, 120), kept: price.name }); }
@@ -237,12 +242,15 @@ function forward(req, res, body, onDone) {
 }
 const refuse = (res, code, msg, extra) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ error: msg, ...extra })); };
 
+function draining() {
+  try { return Date.now() - fs.statSync(STATE + '.drain').mtimeMs < DRAIN_MAX_AGE_MS; } catch { return false; }
+}
 const GATED = new Set(['/session/open', '/session/turn', '/session/offer', '/session/close']);
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
   // A persistent maintenance switch blocks admission while turns and settlements still flow.
   if (['/session/open', '/session/offer', '/api/session-offers'].includes(path) &&
-      fs.existsSync(STATE + '.drain')) {
+      draining()) {
     return refuse(res, 503, 'miner draining for upgrade', { maintenance: true });
   }
 
@@ -276,10 +284,11 @@ server.headersTimeout = 70_000;
 server.requestTimeout = 0; // turns stream for minutes
 
 // Listen first: the miner stays reachable even while the RPC is down (decisions then pass).
+setInterval(priceNow, 5_000).unref(); // pick up a new price file within seconds, even with no traffic
 server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, priceFile: PRICE_FILE, price: priceNow() }));
 connect().catch((e) => log({ ev: 'chain_connect_error', err: String(e.message || e).slice(0, 200) }));
 setInterval(() => {
   prune(); save();
-  log({ ev: 'status', priceMode: priceNow().name, subsidy: subsidy(), head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
+  log({ ev: 'status', priceMode: priceNow().name, drain: draining(), subsidy: subsidy(), head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
     quote: mult == null ? null : +quote().toFixed(2), free, active: Object.keys(sessions).length, owed: mult == null ? null : +owedFlop().toFixed(2) });
 }, 300_000);

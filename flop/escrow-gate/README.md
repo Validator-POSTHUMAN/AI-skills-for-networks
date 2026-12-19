@@ -80,13 +80,14 @@ never logged. The gate acts only on these endpoints:
 | `GATE_UPSTREAM` | required | worker URL from the gate, e.g. `http://<worker container>:8645` |
 | `GATE_RPC` | required | WebSocket RPC; your own archive node is best (the public one answers in 10–15 s) |
 | `GATE_MODE` | `observe` | `observe` logs `would_refuse` and passes everything; `enforce` refuses |
-| `GATE_MARGIN` | `1.5` | multiplier safety factor |
+| `GATE_MARGIN` | `1.25` | multiplier safety factor (runtime 1014049 caps the multiplier at 100; was 1.5) |
 | `GATE_PEAK_BLOCKS` | `1200` | peak window, about one `maxDuration` at ~1 s blocks |
 | `GATE_RESERVE` | `40` | FLOP kept free so the signer never fences on fees |
 | `GATE_STATIC_OFFER_FLOOR` | `16` | the lowest escrow the worker signs offers for (see [Price modes](#price-modes)); on-demand offers are withheld while the dynamic floor is above it |
 | `GATE_SUBSIDY_FLOP` | `0` | FLOP per session you accept to lose to win volume; `0` = every admitted session pays its own fees |
 | `GATE_SUBSIDY_MIN_FREE` | `30000` | the subsidy is off while the free balance is below this (or unknown) |
-| `GATE_PRICE_FILE` | `<state dir>/price-mode.json` | if present, overrides the three settings above; re-read when it changes |
+| `GATE_PRICE_FILE` | `<state dir>/price-mode.json` | if present, overrides the three settings above; checked every 5 s and re-read when it changes |
+| `GATE_DRAIN_MAX_AGE_MS` | `7200000` | a drain file older than this is ignored (one left behind by a crash) |
 | `GATE_QUOTE_EVIDENCE` | `1.3057` | up-front quote per evidence registration at multiplier 1 (the free balance must hold it); `GATE_FEE_UNIT` is read as a fallback |
 | `GATE_FIX_EVIDENCE`, `GATE_UNIT_EVIDENCE` | `0.45`, `0.016` | evidence fee per registration: FLOP plus FLOP per multiplier unit |
 | `GATE_FIX_SETTLE`, `GATE_UNIT_SETTLE` | `0.25`, `0.006` | `settle` fee |
@@ -152,7 +153,8 @@ you trade FLOP for volume: the gate prices every session as if it had that many 
 | profit | 8.5, fee floor off | 0 | 8.5 |
 | greedy | 10, worker fee floor on | 0 | 10 |
 
-At multiplier 100 the dynamic floor is about 0 / 4.8 / 8.3 / 8.3 FLOP, below each mode's minimum.
+At multiplier 100 with `GATE_MARGIN` 1.25 (pricing multiplier 125) the dynamic floor is about 0 / 4.8 / 8.3 / 8.3 FLOP, below each mode's minimum. With a margin of 1.5 it is about 0.9 / 6.2 / 9.7 / 9.7, so profit and cautious would refuse their own minimum.
+`GATE_SUBSIDY_FLOP` and the file's `subsidy` are limited to 50; an invalid value stops the gate (env) or is ignored (file).
 On Testnet (19 Dec 2026) the miners with the most settled sessions accepted escrows from 0.11 to 50 FLOP.
 `flop/miner-kit/miner-mode.sh` switches worker and gate together.
 
@@ -173,9 +175,10 @@ offers signed at the low price are not refused.
 
 ## Maintenance drain
 
-While the file `<GATE_STATE>.drain` exists (default `state/sessions.json.drain`), the gate answers 503
+While the file `<GATE_STATE>.drain` exists (default `state/sessions.json.drain`) and is younger than
+`GATE_DRAIN_MAX_AGE_MS`, the gate answers 503
 `miner draining for upgrade` to `/session/open`, `/session/offer` and `/api/session-offers`. Turns and closes
-still flow. Use it to empty the miner before a worker restart, and remove it afterwards.
+still flow. Use it to empty the miner before a worker restart, and remove it afterwards. The status line shows `drain`.
 
 ## Checks
 
@@ -183,7 +186,7 @@ still flow. Use it to empty the miner before a worker restart, and remove it aft
   - `GET /session/info` (401);
   - `POST /session/info-proof` with the same challenge (identical apart from the signature);
   - `POST /session/offer`.
-- **Status line.** Every 5 minutes the log has a `status` line with `priceMode`, `subsidy`, `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
+- **Status line.** Every 5 minutes the log has a `status` line with `priceMode`, `drain`, `subsidy`, `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
 - **Logged decisions.** Every open decision is logged with `escrow`, `maxTurns`, `floor` and `allowedTurns`. A refused open looks like this:
   `{"ev":"/session/open","decision":"refused","why":"escrow_below_dynamic_floor","escrow":7.32,"maxTurns":1,"floor":72.86,...}`
 
