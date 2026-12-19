@@ -86,6 +86,7 @@ never logged. The gate acts only on these endpoints:
 | `GATE_STATIC_OFFER_FLOOR` | `16` | the lowest escrow the worker signs offers for (see [Price modes](#price-modes)); on-demand offers are withheld while the dynamic floor is above it |
 | `GATE_SUBSIDY_FLOP` | `0` | FLOP per session you accept to lose to win volume; `0` = every admitted session pays its own fees |
 | `GATE_SUBSIDY_MIN_FREE` | `30000` | the subsidy is off while the free balance is below this (or unknown) |
+| `GATE_PRICE_FILE` | `<state dir>/price-mode.json` | if present, overrides the three settings above; re-read when it changes |
 | `GATE_QUOTE_EVIDENCE` | `1.3057` | up-front quote per evidence registration at multiplier 1 (the free balance must hold it); `GATE_FEE_UNIT` is read as a fallback |
 | `GATE_FIX_EVIDENCE`, `GATE_UNIT_EVIDENCE` | `0.45`, `0.016` | evidence fee per registration: FLOP plus FLOP per multiplier unit |
 | `GATE_FIX_SETTLE`, `GATE_UNIT_SETTLE` | `0.25`, `0.006` | `settle` fee |
@@ -155,6 +156,17 @@ At multiplier 100 the dynamic floor is about 0 / 4.8 / 8.3 / 8.3 FLOP, below eac
 On Testnet (19 Dec 2026) the miners with the most settled sessions accepted escrows from 0.11 to 50 FLOP.
 `flop/miner-kit/miner-mode.sh` switches worker and gate together.
 
+**Switching without a restart.** The gate re-reads `state/price-mode.json` whenever it changes, so a mode
+switch is one atomic file write; live turn streams are not cut. Write a temporary file and rename it:
+
+```sh
+printf '{"name":"profit","subsidy":0,"subsidyMinFree":30000,"staticFloor":8.5}\n' > state/price-mode.json.tmp
+mv state/price-mode.json.tmp state/price-mode.json
+```
+
+The log shows `"ev":"price_mode"` with the values in use; an invalid file logs `price_mode_error` and the
+previous values stay. Deleting the file returns to the environment values.
+
 **Order of a switch.** Lowering prices: gate first, then worker. Raising prices: worker first; keep the gate's
 old subsidy for at least `SESSION_OFFER_MAX_DURATION_SECONDS` plus a few minutes, so channels opened on
 offers signed at the low price are not refused.
@@ -171,7 +183,7 @@ still flow. Use it to empty the miner before a worker restart, and remove it aft
   - `GET /session/info` (401);
   - `POST /session/info-proof` with the same challenge (identical apart from the signature);
   - `POST /session/offer`.
-- **Status line.** Every 5 minutes the log has a `status` line with `subsidy`, `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
+- **Status line.** Every 5 minutes the log has a `status` line with `priceMode`, `subsidy`, `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
 - **Logged decisions.** Every open decision is logged with `escrow`, `maxTurns`, `floor` and `allowedTurns`. A refused open looks like this:
   `{"ev":"/session/open","decision":"refused","why":"escrow_below_dynamic_floor","escrow":7.32,"maxTurns":1,"floor":72.86,...}`
 

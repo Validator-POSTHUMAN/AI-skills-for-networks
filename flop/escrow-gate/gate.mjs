@@ -59,9 +59,12 @@ const OVERHEAD = Number(E.GATE_OVERHEAD || 0.05);       // base and length fees 
 const RESERVE = Number(E.GATE_RESERVE || 40);           // FLOP kept free so the signer never fences on fees
 const PEAK_BLOCKS = Number(E.GATE_PEAK_BLOCKS || 1200); // ≈ a session's max duration at ~1 s blocks
 const STATIC_FLOOR = Number(E.GATE_STATIC_OFFER_FLOOR || 16);
-// Price modes (2026-12-19, operator decision): FLOP per session the miner accepts to lose to win volume.
-// 0 = every admitted session pays its own fees. The subsidy switches itself off while the free balance is
-// below GATE_SUBSIDY_MIN_FREE (or unknown), so a long loss-making run cannot drain the fee float.
+// Price modes: GATE_SUBSIDY_FLOP = FLOP per session the miner accepts to lose to win volume (0 = every admitted
+// session pays its own fees). The subsidy switches itself off while the free balance is below
+// GATE_SUBSIDY_MIN_FREE (or unknown), so a long loss-making run cannot drain the fee float.
+// The price file (GATE_PRICE_FILE, default <state dir>/price-mode.json) overrides these three settings and is
+// re-read whenever it changes, so a mode switch needs no restart:
+//   {"name":"profit","subsidy":0,"subsidyMinFree":30000,"staticFloor":8.5}
 const SUBSIDY = Number(E.GATE_SUBSIDY_FLOP || 0);
 const SUBSIDY_MIN_FREE = Number(E.GATE_SUBSIDY_MIN_FREE || 30000);
 const STALE_MS = Number(E.GATE_STALE_MS || 60_000);     // no new head for this long → no chain view
@@ -69,9 +72,28 @@ const CHAIN_TIMEOUT_MS = Number(E.GATE_CHAIN_TIMEOUT_MS || 3_000);
 const TTL_GRACE_MS = Number(E.GATE_TTL_GRACE_MS || 300_000); // kept after sla.maxDuration
 const MAX_BODY = Number(E.GATE_MAX_BODY || 8 << 20);    // larger bodies are passed through unparsed
 const STATE = E.GATE_STATE || '/state/sessions.json';
+const PRICE_FILE = E.GATE_PRICE_FILE || STATE.replace(/[^/]*$/, 'price-mode.json');
 
 const log = (o) => console.log(JSON.stringify({ t: new Date().toISOString(), mode: MODE, ...o }));
 const flop = (big) => Number(BigInt(big) / 10n ** 12n) / 1e6;
+const ENV_PRICE = { name: 'env', subsidy: SUBSIDY, subsidyMinFree: SUBSIDY_MIN_FREE, staticFloor: STATIC_FLOOR };
+let price = ENV_PRICE, priceSeen = null; // priceSeen: mtime of the file in use, or null for env values
+function priceNow() {
+  let st;
+  try { st = fs.statSync(PRICE_FILE); } catch {
+    if (priceSeen !== null) { price = ENV_PRICE; priceSeen = null; log({ ev: 'price_mode', ...price, source: 'env' }); }
+    return price;
+  }
+  if (st.mtimeMs === priceSeen) return price;
+  priceSeen = st.mtimeMs;
+  try {
+    const j = JSON.parse(fs.readFileSync(PRICE_FILE, 'utf8'));
+    const n = (k) => { const v = Number(j[k] ?? ENV_PRICE[k]); if (!Number.isFinite(v) || v < 0) throw new Error(`bad ${k}`); return v; };
+    price = { name: String(j.name || 'file').slice(0, 32), subsidy: n('subsidy'), subsidyMinFree: n('subsidyMinFree'), staticFloor: n('staticFloor') };
+    log({ ev: 'price_mode', ...price, source: 'file' });
+  } catch (e) { log({ ev: 'price_mode_error', err: String(e.message).slice(0, 120), kept: price.name }); }
+  return price;
+}
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, bad) => setTimeout(() => bad(new Error('chain_timeout')), ms))]);
 
 // ---- chain view (never blocks the proxy: decisions pass while there is no fresh view) -----------
@@ -112,7 +134,7 @@ const regCost = () => FIX_EVIDENCE + UNIT_EVIDENCE * pricingMult();             
 const fixedCost = () => FIX_SETTLE + FIX_TOPLOC + FIX_ACK + (UNIT_SETTLE + UNIT_TOPLOC + UNIT_ACK) * pricingMult() + OVERHEAD; // per session, whatever its turns
 const quote = () => QUOTE_EVIDENCE * pricingMult();                                    // must be free at each submission
 // Smallest escrow that pays for the session's fixed fees plus open + 1 turn at the pricing multiplier.
-const subsidy = () => (free != null && free >= SUBSIDY_MIN_FREE ? SUBSIDY : 0);
+const subsidy = () => { const p = priceNow(); return free != null && free >= p.subsidyMinFree ? p.subsidy : 0; };
 const dynamicFloor = () => Math.max(0, fixedCost() + 2 * regCost() - subsidy()) / PAYOUT;
 const budgetRegs = (escrow) => Math.floor((PAYOUT * escrow + subsidy() - fixedCost()) / regCost());
 
@@ -180,8 +202,8 @@ function decideOffer() {
   if (!api || !fresh()) return { pass: true, why: 'no_chain_view' };
   const floor = dynamicFloor();
   const room = headroom();
-  const base = { mult, pricing: +pricingMult().toFixed(3), floor: +floor.toFixed(2), quote: +quote().toFixed(2), staticFloor: STATIC_FLOOR, free };
-  if (floor > STATIC_FLOOR) return { pass: false, code: 503, why: 'fees_above_offer_floor', ...base };
+  const base = { mult, pricing: +pricingMult().toFixed(3), floor: +floor.toFixed(2), quote: +quote().toFixed(2), staticFloor: priceNow().staticFloor, free };
+  if (floor > base.staticFloor) return { pass: false, code: 503, why: 'fees_above_offer_floor', ...base };
   if (room < 0) return { pass: false, code: 503, why: 'fee_float', ...base };
   if (room < fixedCost() + 2 * regCost()) return { pass: false, code: 503, why: 'fee_reserve', ...base };
   return { pass: true, why: 'ok', ...base };
@@ -254,10 +276,10 @@ server.headersTimeout = 70_000;
 server.requestTimeout = 0; // turns stream for minutes
 
 // Listen first: the miner stays reachable even while the RPC is down (decisions then pass).
-server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR, subsidy: SUBSIDY, subsidyMinFree: SUBSIDY_MIN_FREE }));
+server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, priceFile: PRICE_FILE, price: priceNow() }));
 connect().catch((e) => log({ ev: 'chain_connect_error', err: String(e.message || e).slice(0, 200) }));
 setInterval(() => {
   prune(); save();
-  log({ ev: 'status', subsidy: subsidy(), head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
+  log({ ev: 'status', priceMode: priceNow().name, subsidy: subsidy(), head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
     quote: mult == null ? null : +quote().toFixed(2), free, active: Object.keys(sessions).length, owed: mult == null ? null : +owedFlop().toFixed(2) });
 }, 300_000);
