@@ -59,6 +59,11 @@ const OVERHEAD = Number(E.GATE_OVERHEAD || 0.05);       // base and length fees 
 const RESERVE = Number(E.GATE_RESERVE || 40);           // FLOP kept free so the signer never fences on fees
 const PEAK_BLOCKS = Number(E.GATE_PEAK_BLOCKS || 1200); // ≈ a session's max duration at ~1 s blocks
 const STATIC_FLOOR = Number(E.GATE_STATIC_OFFER_FLOOR || 16);
+// Price modes (2026-12-19, operator decision): FLOP per session the miner accepts to lose to win volume.
+// 0 = every admitted session pays its own fees. The subsidy switches itself off while the free balance is
+// below GATE_SUBSIDY_MIN_FREE (or unknown), so a long loss-making run cannot drain the fee float.
+const SUBSIDY = Number(E.GATE_SUBSIDY_FLOP || 0);
+const SUBSIDY_MIN_FREE = Number(E.GATE_SUBSIDY_MIN_FREE || 30000);
 const STALE_MS = Number(E.GATE_STALE_MS || 60_000);     // no new head for this long → no chain view
 const CHAIN_TIMEOUT_MS = Number(E.GATE_CHAIN_TIMEOUT_MS || 3_000);
 const TTL_GRACE_MS = Number(E.GATE_TTL_GRACE_MS || 300_000); // kept after sla.maxDuration
@@ -107,8 +112,9 @@ const regCost = () => FIX_EVIDENCE + UNIT_EVIDENCE * pricingMult();             
 const fixedCost = () => FIX_SETTLE + FIX_TOPLOC + FIX_ACK + (UNIT_SETTLE + UNIT_TOPLOC + UNIT_ACK) * pricingMult() + OVERHEAD; // per session, whatever its turns
 const quote = () => QUOTE_EVIDENCE * pricingMult();                                    // must be free at each submission
 // Smallest escrow that pays for the session's fixed fees plus open + 1 turn at the pricing multiplier.
-const dynamicFloor = () => (fixedCost() + 2 * regCost()) / PAYOUT;
-const budgetRegs = (escrow) => Math.floor((PAYOUT * escrow - fixedCost()) / regCost());
+const subsidy = () => (free != null && free >= SUBSIDY_MIN_FREE ? SUBSIDY : 0);
+const dynamicFloor = () => Math.max(0, fixedCost() + 2 * regCost() - subsidy()) / PAYOUT;
+const budgetRegs = (escrow) => Math.floor((PAYOUT * escrow + subsidy() - fixedCost()) / regCost());
 
 // ---- sessions (persisted so a restart keeps the owed-fee reserve) --------------------------------
 // Entries are written when a decision admits a request and undone if the worker does not accept it,
@@ -212,6 +218,12 @@ const refuse = (res, code, msg, extra) => { res.writeHead(code, { 'content-type'
 const GATED = new Set(['/session/open', '/session/turn', '/session/offer', '/session/close']);
 const server = http.createServer((req, res) => {
   const path = (req.url || '').split('?')[0];
+  // A persistent maintenance switch blocks admission while turns and settlements still flow.
+  if (['/session/open', '/session/offer', '/api/session-offers'].includes(path) &&
+      fs.existsSync(STATE + '.drain')) {
+    return refuse(res, 503, 'miner draining for upgrade', { maintenance: true });
+  }
+
   if (req.method !== 'POST' || !GATED.has(path)) return forward(req, res, null);
   // Buffer the (small JSON) body; anything larger than MAX_BODY is passed through unparsed.
   const chunks = []; let n = 0, overflow = false;
@@ -242,10 +254,10 @@ server.headersTimeout = 70_000;
 server.requestTimeout = 0; // turns stream for minutes
 
 // Listen first: the miner stays reachable even while the RPC is down (decisions then pass).
-server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR }));
+server.listen(PORT, '0.0.0.0', () => log({ ev: 'listening', port: PORT, upstream: UPSTREAM.host, quoteEvidence: QUOTE_EVIDENCE, units: { evidence: UNIT_EVIDENCE, settle: UNIT_SETTLE, toploc: UNIT_TOPLOC, ack: UNIT_ACK }, fixed: { evidence: FIX_EVIDENCE, settle: FIX_SETTLE, toploc: FIX_TOPLOC, ack: FIX_ACK }, margin: MARGIN, reserve: RESERVE, peakBlocks: PEAK_BLOCKS, staticFloor: STATIC_FLOOR, subsidy: SUBSIDY, subsidyMinFree: SUBSIDY_MIN_FREE }));
 connect().catch((e) => log({ ev: 'chain_connect_error', err: String(e.message || e).slice(0, 200) }));
 setInterval(() => {
   prune(); save();
-  log({ ev: 'status', head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
+  log({ ev: 'status', subsidy: subsidy(), head, fresh: fresh(), mult, pricing: mult == null ? null : +pricingMult().toFixed(3), floor: mult == null ? null : +dynamicFloor().toFixed(2),
     quote: mult == null ? null : +quote().toFixed(2), free, active: Object.keys(sessions).length, owed: mult == null ? null : +owedFlop().toFixed(2) });
 }, 300_000);
