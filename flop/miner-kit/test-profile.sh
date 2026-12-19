@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash -n install.sh
 bash -n ../escrow-gate/install-gate.sh
+bash -n miner-mode.sh
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 bash install.sh --print-profile > "$tmp/profile.yml"
@@ -15,7 +16,7 @@ services:
       UNRELATED: keep
       SESSION_OFFER_MIN_ESCROW_FLOP: "5"
 BASE
-sed -n '/^profile_env() {/,/^}/p' install.sh > "$tmp/render.sh"
+sed -n '/^mode_values() {/,/^}/p; /^profile_env() {/,/^}/p' install.sh > "$tmp/render.sh"
 sed -n '/^  if \[ .*ipv4first.*PROFILE_ENABLED.*then$/,/^  fi$/p' install.sh >> "$tmp/render.sh"
 DIR=$tmp
 for RPC_NET in '' test-rpc; do
@@ -34,8 +35,9 @@ for RPC_NET in '' test-rpc; do
         (($w.networks | has("flop-rpc")) == ($net != "")) and
         (($env.NODE_OPTIONS == "--dns-result-order=ipv4first") == ($dns == "1")) and
         (if $enabled == "1" then
-          $env.SESSION_OFFER_MIN_ESCROW_FLOP == "10" and
-          $env.SESSION_OFFER_MAX_FEE_MULTIPLIER == "100" and $env.SESSION_DA_TIMEOUT_MS == "300000"
+          $env.SESSION_OFFER_MIN_ESCROW_FLOP == "8.5" and $env.SESSION_OFFER_BASE_MINER_FEES_FLOP == "0" and
+          $env.MINER_MAX_CONCURRENT_SESSIONS == "32" and
+          $env.SESSION_OFFER_MAX_FEE_MULTIPLIER == "100" and $env.SESSION_DA_TIMEOUT_MS == "600000"
         else
           $env.SESSION_OFFER_MIN_ESCROW_FLOP == "5" and
           $env.SESSION_OFFER_MAX_FEE_MULTIPLIER == null and $env.SESSION_DA_TIMEOUT_MS == null
@@ -47,3 +49,37 @@ for RPC_NET in '' test-rpc; do
   done
 done
 echo "PASS: 8 profile, DNS and network combinations"
+
+# every price mode renders the values miner-mode.sh uses
+for m in aggressive cautious profit greedy; do
+  bash install.sh --print-profile --mode "$m" > "$tmp/m.yml"
+  want=$(bash miner-mode.sh --print-mode "$m" | grep -E '^(SESSION_OFFER_MIN_ESCROW_FLOP|SESSION_OFFER_BASE_MINER_FEES_FLOP|MINER_MAX_CONCURRENT_SESSIONS)=' | sort)
+  got=$(docker compose -p profile-test -f "$tmp/base.yml" -f "$tmp/m.yml" config --format json |
+    jq -r '.services.worker.environment | to_entries[] | select(.key|test("^(SESSION_OFFER_MIN_ESCROW_FLOP|SESSION_OFFER_BASE_MINER_FEES_FLOP|MINER_MAX_CONCURRENT_SESSIONS)$")) | "\(.key)=\(.value)"' | sort)
+  [ "$got" = "$want" ] || { echo "FAIL: mode $m renders"; echo "$got"; echo "want"; echo "$want"; exit 1; }
+done
+! bash install.sh --print-profile --mode nosuch >/dev/null 2>&1 || { echo "FAIL: unknown mode accepted"; exit 1; }
+echo "PASS: 4 price modes match miner-mode.sh"
+
+# miner-mode.sh's env editor places the mode keys on four compose layouts (literal, pass-through, no env block, empty file)
+J='{"SESSION_OFFER_MIN_ESCROW_FLOP":"0.1","SESSION_OFFER_BASE_MINER_FEES_FLOP":"0","SESSION_OFFER_FEE_COVERAGE_MULTIPLE":"","MINER_MAX_CONCURRENT_SESSIONS":"32"}'
+L="$tmp/layout"; mkdir -p "$L"
+printf 'services:\n  worker:\n    image: example/worker:test\n    environment:\n      MINER_MAX_CONCURRENT_SESSIONS: ${MINER_MAX_CONCURRENT_SESSIONS:-}\n      SESSION_OFFER_MIN_ESCROW_FLOP: "10"\n' > "$L/docker-compose.miner.yml"
+printf 'services:\n  backend:\n    image: example/backend:test\n' > "$L/docker-compose.backend.yml"
+n=0
+for local in \
+  'services:\n  worker:\n    environment:\n      NODE_OPTIONS: "--dns-result-order=ipv4first"\n' \
+  '# kit\nservices:\n  worker:\n    environment:\n      SESSION_OFFER_MIN_ESCROW_FLOP: "8.5"\n      SESSION_OFFER_BASE_MINER_FEES_FLOP: "0"\n    networks: [default]\n' \
+  'services:\n  worker:\n    networks: [default]\n' \
+  ''; do
+  printf "$local" > "$L/docker-compose.local.yml"; printf 'MINER_MAX_CONCURRENT_SESSIONS=16\nOTHER=1\n' > "$L/miner.env"
+  python3 -I -c "$(sed -n "/^SET_WORKER_ENV=\$(cat <<'PY'\$/,/^PY\$/p" miner-mode.sh | sed '1d;$d')" "$L" "$J" >/dev/null
+  docker compose -p profile-test --project-directory "$L" --env-file "$L/miner.env" -f "$L/docker-compose.miner.yml" \
+    -f "$L/docker-compose.backend.yml" -f "$L/docker-compose.local.yml" config --format json |
+    jq -e '.services.worker.environment | .SESSION_OFFER_MIN_ESCROW_FLOP == "0.1" and .SESSION_OFFER_BASE_MINER_FEES_FLOP == "0"
+      and .SESSION_OFFER_FEE_COVERAGE_MULTIPLE == "" and .MINER_MAX_CONCURRENT_SESSIONS == "32"' >/dev/null \
+    || { echo "FAIL: set-worker-env layout $n"; exit 1; }
+  grep -q '^OTHER=1$' "$L/miner.env" || { echo "FAIL: miner.env lost a line"; exit 1; }
+  n=$((n + 1))
+done
+echo "PASS: env editor on $n compose layouts"
