@@ -5,20 +5,39 @@ for the evidence fees at the current network fee level, so the miner's fee balan
 
 ## Why a fixed floor is not enough
 
-Measured on Testnet, December 2026 (worker 0.1.544):
+**Costs since runtime 1014049 (7 December 2026, block 1,024,892).** The fee multiplier is now capped: it stayed between 2 and 100 in the first ~2,300 blocks, and the SDK and CLI refuse to open sessions above 50. Fees gained a part that does not depend on the multiplier, so the gate prices each call as `FIX + UNIT × multiplier`. Fitted on every miner call of those blocks (`tools/fee-ratios-1014049.mjs`, `tools/evidence-quote.mjs`) and rounded up:
 
-- **Cost.** Each `computeChannel.registerSessionEvidence` costs `1.3057 × NextFeeMultiplier` FLOP.
-  - The fee is almost all weight fee; the length fee is negligible.
-  - A session registers once for the session record and once per turn: two registrations for one turn.
-- **Pay.** Settlement pays the miner **85 % of the escrow**, whatever the number of tokens.
-- **Multiplier.** `transactionPayment.nextFeeMultiplier` moved between about 3 and 23 within one day. It went from 4 to 23.5 in about 1,000 blocks.
+| Call | Fitted fee, FLOP | Gate default (`FIX` + `UNIT` × mult) |
+|---|---|---|
+| `registerSessionEvidence` | 0.42 + 0.0157 × mult (all miners; tips included) | 0.45 + 0.016 × mult |
+| `settle` | 0.18 + 0.0037 × mult (few samples) | 0.25 + 0.006 × mult |
+| `submitToplocEvidence` | 0.06 + 0.0020 × mult | 0.08 + 0.003 × mult |
+| `forceAck` | p50 0.04 FLOP | 0.05 + 0.005 × mult |
 
-| Multiplier | Miner cost per 1-turn session | Break-even escrow | With ×1.5 margin |
+- The runtime caps the inclusion fee of a fresh, successful evidence registration at `computeChannel.sessionEvidenceInclusionFeeCap` = 0.012 FLOP × multiplier, plus any tip.
+- The up-front evidence quote could not be read for 1014049 (`TransactionPaymentApi_query_info` traps on these calls), so the gate keeps the 1014047 bound of `1.3057 × multiplier`. With the multiplier capped at about 100 that is at most about 160 FLOP.
+- A 1-turn session at multiplier 5 costs the miner about 1.6 FLOP, at multiplier 100 about 6 FLOP.
+
+**Costs under runtime 1014047 (4–7 December 2026).** Every fee a session costs the miner is a weight fee, so it scales with `transactionPayment.nextFeeMultiplier`. Measured on Testnet blocks of 4–6 December 2026, at multipliers 109–1026 (`tools/fee-ratios.mjs`), in FLOP per multiplier unit:
+
+| Call | p50 | p90 / p99 | Notes |
 |---|---|---|---|
-| 1 | 2.9 FLOP | 3.4 | 4.9 |
-| 3.5 | 9.4 | 11 | 16 |
-| 10 | 26 | 31 | 46 |
-| 23 | 60 | 71 | 106 |
+| `settle` | 0.0178 | 0.0183 (p90) | not refunded; once per session |
+| `submitToplocEvidence` | 0.0022 | 0.0024 (p90) | once per session |
+| `forceAck` | 0.0040 | 0.0040 (p90) | on a force open |
+| `registerSessionEvidence`, charged | 0.0004 | 0.0019 (p99) | 1 + turns per session, after the refund |
+| `registerSessionEvidence`, **quoted** | 1.3057 | | must be **free** at each submission |
+
+- **The quote is the catch.** The runtime refunds evidence fees down to the weight used, but the free balance must still hold the full quote of `1.3057 × multiplier` when the call is submitted. If it cannot, the call fails with `1010 Inability to pay some fees` and the signer fences (flop-labs/network#2931). At multipliers of 300–700 that is 400–900 FLOP.
+- **Pay.** Settlement pays the miner **85 % of the escrow**, whatever the number of tokens.
+- **Before 1014047** every registration cost the full `1.3057 × multiplier`. That is what drained miners in early December, and what older versions of this gate priced.
+
+| Multiplier | Miner cost per 1-turn session | Break-even escrow | Free balance needed for the quote |
+|---|---|---|---|
+| 10 | 0.3 FLOP | 0.4 | 13 |
+| 100 | 2.9 | 3.4 | 131 |
+| 300 | 8.6 | 10 | 392 |
+| 700 | 20 | 24 | 914 |
 
 **What went wrong with a fixed 3.5 FLOP floor.**
 - On the night of 1–2 December, a 4090 miner's free balance fell from 219 to 0.5 FLOP while it served 32 paid sessions. On 2 December it lost about 740 FLOP in 40 minutes.
@@ -36,9 +55,9 @@ never logged. The gate acts only on these endpoints:
 
 | Request | Gate decision |
 |---|---|
-| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`, `sla.maxDuration`). Turn budget = `floor((0.85 × escrow − overhead) / (1.3057 × pricing multiplier)) − 1`, capped at `maxTurns` and at what the fee reserve can still carry. Answers **402** with `minEscrowFlop` when the escrow pays for less than one turn, and **503** (retry later) when the reserve cannot carry one more turn after the fees still owed by admitted sessions. |
+| `POST /session/open` | Reads the channel on chain (`computeChannel.channels`: escrow, `sla.maxTurns`, `sla.maxDuration`). Turn budget = `floor((0.85 × escrow − fixed) / evidence) − 1`, where `fixed` = (settle + TOPLOC + forceAck units) × pricing multiplier + overhead and `evidence` = the charged evidence unit × pricing multiplier; capped at `maxTurns` and at what the balance can still carry. Answers **402** with `minEscrowFlop` when the escrow pays for less than one turn; **503** `fee_float` when the free balance, minus the fees still owed by admitted sessions and the reserve, cannot hold the up-front evidence quote; **503** `fee_reserve` when it cannot carry one more turn. |
 | `POST /session/turn` | **402** once the channel has used its turn budget. |
-| `POST /session/offer` | **503** while the dynamic floor is above the static offer floor, or the reserve is short. |
+| `POST /session/offer` | **503** while the dynamic floor is above the static offer floor, while the free balance cannot hold the up-front evidence quote (`fee_float`), or while the reserve is short. |
 | `POST /session/close` | Passed; the session stops counting against the reserve. |
 
 - **Pricing multiplier** = `max(current × GATE_MARGIN, highest multiplier of the last GATE_PEAK_BLOCKS blocks)`.
@@ -61,13 +80,22 @@ never logged. The gate acts only on these endpoints:
 | `GATE_UPSTREAM` | required | worker URL from the gate, e.g. `http://<worker container>:8645` |
 | `GATE_RPC` | required | WebSocket RPC; your own archive node is best (the public one answers in 10–15 s) |
 | `GATE_MODE` | `observe` | `observe` logs `would_refuse` and passes everything; `enforce` refuses |
-| `GATE_MARGIN` | `1.5` | multiplier safety factor |
+| `GATE_MARGIN` | `1.25` | multiplier safety factor (runtime 1014049 caps the multiplier at 100; was 1.5) |
 | `GATE_PEAK_BLOCKS` | `1200` | peak window, about one `maxDuration` at ~1 s blocks |
 | `GATE_RESERVE` | `40` | FLOP kept free so the signer never fences on fees |
-| `GATE_STATIC_OFFER_FLOOR` | `16` | must equal `SESSION_OFFER_MIN_ESCROW_FLOP` in the worker env |
-| `GATE_FEE_UNIT` | `1.3057` | FLOP per registration at multiplier 1; re-measure after runtime upgrades |
+| `GATE_STATIC_OFFER_FLOOR` | `16` | the lowest escrow the worker signs offers for (see [Price modes](#price-modes)); on-demand offers are withheld while the dynamic floor is above it |
+| `GATE_SUBSIDY_FLOP` | `0` | FLOP per session you accept to lose to win volume; `0` = every admitted session pays its own fees |
+| `GATE_SUBSIDY_MIN_FREE` | `30000` | the subsidy is off while the free balance is below this (or unknown) |
+| `GATE_PRICE_FILE` | `<state dir>/price-mode.json` | if present, overrides the three settings above; checked every 5 s and re-read when it changes |
+| `GATE_DRAIN_MAX_AGE_MS` | `7200000` | a drain file older than this is ignored (one left behind by a crash) |
+| `GATE_QUOTE_EVIDENCE` | `1.3057` | up-front quote per evidence registration at multiplier 1 (the free balance must hold it); `GATE_FEE_UNIT` is read as a fallback |
+| `GATE_FIX_EVIDENCE`, `GATE_UNIT_EVIDENCE` | `0.45`, `0.016` | evidence fee per registration: FLOP plus FLOP per multiplier unit |
+| `GATE_FIX_SETTLE`, `GATE_UNIT_SETTLE` | `0.25`, `0.006` | `settle` fee |
+| `GATE_FIX_TOPLOC`, `GATE_UNIT_TOPLOC` | `0.08`, `0.003` | `submitToplocEvidence` fee |
+| `GATE_FIX_ACK`, `GATE_UNIT_ACK` | `0.05`, `0.005` | `forceAck` fee, counted for every session |
+| | | defaults are for runtime 1014049; for 1014047 set every `FIX` to `0` and the units to 0.0019, 0.0183, 0.0024, 0.0040 |
 | `GATE_PAYOUT` | `0.85` | miner share of the escrow at settlement |
-| `GATE_OVERHEAD` | `0.25` | other per-session fees (open, TOPLOC, settle) |
+| `GATE_OVERHEAD` | `0.05` | base and length fees per session, FLOP (not multiplier-scaled) |
 | `GATE_STALE_MS` | `60000` | no new head for this long → treated as no chain view |
 | `GATE_CHAIN_TIMEOUT_MS` | `3000` | channel read timeout on `/session/open` |
 | `GATE_TTL_GRACE_MS` | `300000` | an admitted session is kept this long after its `sla.maxDuration` |
@@ -101,13 +129,64 @@ never logged. The gate acts only on these endpoints:
 
 Your local tools that reach the worker with `docker exec … 127.0.0.1:8645` are unaffected, because that is the container's own port.
 
+## Price modes
+
+By default the gate admits a session only when its escrow pays for its own fees. `GATE_SUBSIDY_FLOP` lets
+you trade FLOP for volume: the gate prices every session as if it had that many FLOP more.
+
+- Turn budget becomes `floor((0.85 × escrow + subsidy − fixed) / evidence) − 1`; the dynamic floor becomes
+  `max(0, fixed + 2 × evidence − subsidy) / 0.85`. The balance checks (`fee_float`, `fee_reserve`) are unchanged.
+- The subsidy applies to **every** admitted session, so a large escrow also gets a few more turns. Worst case,
+  the gate's estimate of the loss is the subsidy per session.
+- **Guard.** While the free balance is below `GATE_SUBSIDY_MIN_FREE` the subsidy is 0. With
+  `GATE_STATIC_OFFER_FLOOR` set to the worker's low minimum, on-demand offers then answer 503
+  `fees_above_offer_floor`, which is the signal to raise prices. Standing offers do not pass the gate, so
+  watch for it.
+- The worker has its own fee floor: it signs `max(SESSION_OFFER_MIN_ESCROW_FLOP,
+  ceil(SESSION_OFFER_BASE_MINER_FEES_FLOP × multiplier) × SESSION_OFFER_FEE_COVERAGE_MULTIPLE)`, defaults 0.05
+  and 2, which is 10 FLOP at multiplier 100. To go lower set `SESSION_OFFER_BASE_MINER_FEES_FLOP=0`.
+
+| Mode | worker min escrow | `GATE_SUBSIDY_FLOP` | `GATE_STATIC_OFFER_FLOOR` |
+|---|---|---|---|
+| aggressive | 0.1, fee floor off | 7.5 | 0.1 |
+| cautious | 5, fee floor off | 3 | 5 |
+| profit | 8.5, fee floor off | 0 | 8.5 |
+| greedy | 10, worker fee floor on | 0 | 10 |
+
+At multiplier 100 with `GATE_MARGIN` 1.25 (pricing multiplier 125) the dynamic floor is about 0 / 4.8 / 8.3 / 8.3 FLOP, below each mode's minimum. With a margin of 1.5 it is about 0.9 / 6.2 / 9.7 / 9.7, so profit and cautious would refuse their own minimum.
+`GATE_SUBSIDY_FLOP` and the file's `subsidy` are limited to 50; an invalid value stops the gate (env) or is ignored (file).
+On Testnet (19 Dec 2026) the miners with the most settled sessions accepted escrows from 0.11 to 50 FLOP.
+`flop/miner-kit/miner-mode.sh` switches worker and gate together.
+
+**Switching without a restart.** The gate re-reads `state/price-mode.json` whenever it changes, so a mode
+switch is one atomic file write; live turn streams are not cut. Write a temporary file and rename it:
+
+```sh
+printf '{"name":"profit","subsidy":0,"subsidyMinFree":30000,"staticFloor":8.5}\n' > state/price-mode.json.tmp
+mv state/price-mode.json.tmp state/price-mode.json
+```
+
+The log shows `"ev":"price_mode"` with the values in use; an invalid file logs `price_mode_error` and the
+previous values stay. Deleting the file returns to the environment values.
+
+**Order of a switch.** Lowering prices: gate first, then worker. Raising prices: worker first; keep the gate's
+old subsidy for at least `SESSION_OFFER_MAX_DURATION_SECONDS` plus a few minutes, so channels opened on
+offers signed at the low price are not refused.
+
+## Maintenance drain
+
+While the file `<GATE_STATE>.drain` exists (default `state/sessions.json.drain`) and is younger than
+`GATE_DRAIN_MAX_AGE_MS`, the gate answers 503
+`miner draining for upgrade` to `/session/open`, `/session/offer` and `/api/session-offers`. Turns and closes
+still flow. Use it to empty the miner before a worker restart, and remove it afterwards. The status line shows `drain`.
+
 ## Checks
 
 - **Identical answers.** Through the gate and directly from the worker (`127.0.0.1:8647`), these must match:
   - `GET /session/info` (401);
   - `POST /session/info-proof` with the same challenge (identical apart from the signature);
   - `POST /session/offer`.
-- **Status line.** Every 5 minutes the log has a `status` line with `mult`, `pricing`, `floor`, `free`, `active` and `owed`.
+- **Status line.** Every 5 minutes the log has a `status` line with `priceMode`, `drain`, `subsidy`, `mult`, `pricing`, `floor`, `quote`, `free`, `active` and `owed`.
 - **Logged decisions.** Every open decision is logged with `escrow`, `maxTurns`, `floor` and `allowedTurns`. A refused open looks like this:
   `{"ev":"/session/open","decision":"refused","why":"escrow_below_dynamic_floor","escrow":7.32,"maxTurns":1,"floor":72.86,...}`
 
@@ -122,8 +201,13 @@ The tunnel needs no change; it targets the same port.
 
 ## Limits
 
-- The fee constants are measurements, not protocol constants. Re-measure `GATE_FEE_UNIT` after a runtime upgrade:
-  `payment.queryFeeDetails` on one of your `registerSessionEvidence` extrinsics, divided by the multiplier at its parent block.
+- The fee constants are measurements, not protocol constants. Re-measure them after every runtime upgrade with `tools/fee-ratios.mjs`. It is read-only: it samples recent blocks and prints each miner call's paid fee divided by the multiplier at its parent block.
+
+  ```sh
+  docker run --rm --network <rpc network> -e RPC=ws://<rpc>:9944 -v "$PWD":/app -w /app node:24-alpine node tools/fee-ratios.mjs
+  ```
+
+  The up-front evidence quote is `payment.queryFeeDetails` on a `registerSessionEvidence` extrinsic, divided by the multiplier.
 - The turn budget is tracked by the gate. Turns that reach the worker without the gate (for example, another proxy) are not counted.
 - While there is no fresh chain view the gate fails open and passes everything (see Fail-open).
 - The gate does not know the escrow before `/session/open`. A force-open that the gate refuses still cost the agent its open fee, and it raises your `failedAcks` counter.
