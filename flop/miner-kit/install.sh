@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FLOP Testnet miner preparation (miner-kit 1.1, POSTHUMAN). Prepares a host from FLOP's official miner pack and stops
+# FLOP Testnet miner preparation (miner-kit 1.2, POSTHUMAN). Prepares a host from FLOP's official miner pack and stops
 # before anything that signs. Everything runs inside main(), called on the last line, so a truncated
 # `curl | bash` download executes nothing.
 set -euo pipefail
@@ -11,9 +11,16 @@ FLOP Testnet miner preparation (POSTHUMAN)
   curl -fsSL https://hub.posthuman.digital/flop/miner.sh | sudo bash -s -- \
     --host miner.example.com --model qwen3-4b [--tunnel] [--rpc-network flop-testnet-rpc] [--start-backend] [--posthuman-profile]
 
-  --posthuman-profile  opt in to 10 test FLOP minimum escrow, 100x fee multiplier ceiling and 300s DA timeout.
-                       May increase fees. Match the floor on a separate gate before serving traffic.
-  --print-profile  print worker Compose YAML only, without installation or root access.
+  --posthuman-profile  opt in to the POSTHUMAN worker profile in price mode "profit" (see --mode): 100x fee
+                       multiplier ceiling, 600 s DA timeout, 32 session slots, minimum escrow 8.5 test FLOP.
+                       Run the escrow gate with the same mode before serving traffic (flop/escrow-gate).
+  --mode M         opt in to the profile in price mode M (implies --posthuman-profile):
+                     aggressive  min escrow 0.1, worker fee floor off, 32 slots  (volume; cheap sessions lose fees)
+                     cautious    min escrow 5,   worker fee floor off, 32 slots  (about break-even)
+                     profit      min escrow 8.5, worker fee floor off, 32 slots  (default; each session pays its fees)
+                     greedy      min escrow 10,  worker fee floor on,  16 slots
+                   Switch later with miner-mode.sh from the same kit.
+  --print-profile [--mode M]  print worker Compose YAML only, without installation or root access.
   --host           public DNS name of the session endpoint (required)
   --model          qwen3-4b (verified on a 24 GB card) or qwen3-8b (needs more than 24 GB, flop-labs/network#1492)
   --project        Docker Compose project name (default flop-miner-01)
@@ -94,21 +101,40 @@ ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  ./vocab.json" 
   esac
 }
 
-profile_env() {
-  cat <<'PROFILE'
-      SESSION_OFFER_MIN_ESCROW_FLOP: "10"
+# price modes: min escrow, worker base miner fees (0 = the worker's own fee floor off, "" = its default 0.05 FLOP
+# x multiplier x 2, which is 10 FLOP at multiplier 100), session slots. Keep in sync with miner-mode.sh.
+mode_values() {
+  case "$1" in
+    aggressive) echo "0.1 0 32" ;;
+    cautious) echo "5 0 32" ;;
+    profit) echo "8.5 0 32" ;;
+    greedy) echo "10 - 16" ;;
+    *) return 1 ;;
+  esac
+}
+
+profile_env() { # [mode], default profit
+  local v; v="$(mode_values "${1:-profit}")" || die "--mode must be aggressive, cautious, profit or greedy"
+  set -- $v; [ "$2" = - ] && set -- "$1" "" "$3"
+  cat <<PROFILE
+      SESSION_OFFER_MIN_ESCROW_FLOP: "$1"
+      SESSION_OFFER_BASE_MINER_FEES_FLOP: "$2"
+      MINER_MAX_CONCURRENT_SESSIONS: "$3"
       SESSION_OFFER_MAX_FEE_MULTIPLIER: "100"
-      SESSION_DA_TIMEOUT_MS: "300000"
+      SESSION_DA_TIMEOUT_MS: "600000"
 PROFILE
 }
 
 main() {
-  if [ "$#" = 1 ] && [ "$1" = --print-profile ]; then
+  if [ "${1:-}" = --print-profile ]; then
+    local pm=profit
+    if [ "$#" = 3 ] && [ "$2" = --mode ]; then pm="$3"; elif [ "$#" != 1 ]; then die "usage: --print-profile [--mode M]"; fi
+    mode_values "$pm" >/dev/null || die "--mode must be aggressive, cautious, profit or greedy"
     printf 'services:\n  worker:\n    environment:\n'
-    profile_env
+    profile_env "$pm"
     return
   fi
-  local PROFILE_ENABLED=0
+  local PROFILE_ENABLED=0 PRICE_MODE=profit
   local DIR="/opt/flop-miner"
   local HOST="" MODEL="" PROJECT="flop-miner-01" TUNNEL=0 RPC_NET="" RPC_ALIAS="flop-testnet-rpc"
   local MODEL_DIR="" START_BACKEND=0
@@ -123,6 +149,7 @@ main() {
       --rpc-alias) RPC_ALIAS="${2:-}"; shift 2 ;;
       --model-dir) MODEL_DIR="${2:-}"; shift 2 ;;
       --posthuman-profile) PROFILE_ENABLED=1; shift ;;
+      --mode) PRICE_MODE="${2:-}"; PROFILE_ENABLED=1; shift 2 ;;
       --start-backend) START_BACKEND=1; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "unknown option $1 (see --help)" ;;
@@ -142,6 +169,7 @@ main() {
   [ -z "$RPC_NET" ] || [[ "$RPC_NET" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]] || die "--rpc-network: letters, digits, _ . - only"
   [[ "$RPC_ALIAS" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--rpc-alias: lowercase letters, digits, - only"
   model_info "$MODEL"
+  mode_values "$PRICE_MODE" >/dev/null || die "--mode must be aggressive, cautious, profit or greedy"
   # a new miner only: an empty directory, or this kit's own unfinished run from before any account existed
   local RESUME=0 f
   if [ -n "$(ls -A "$DIR" 2>/dev/null)" ]; then
@@ -285,7 +313,7 @@ PY
       if [ "$ipv4first" = 1 ] || [ "$PROFILE_ENABLED" = 1 ]; then
         echo "    environment:"
         if [ "$ipv4first" = 1 ]; then echo '      NODE_OPTIONS: "--dns-result-order=ipv4first"'; fi
-        if [ "$PROFILE_ENABLED" = 1 ]; then profile_env; fi
+        if [ "$PROFILE_ENABLED" = 1 ]; then profile_env "${PRICE_MODE:-profit}"; fi
       fi
       if [ -n "$RPC_NET" ]; then
         printf '    networks: [default, flop-rpc]\nnetworks:\n  flop-rpc:\n    name: %s\n    external: true\n' "$RPC_NET"
@@ -326,10 +354,13 @@ PY
   echo "ok  decode policy $(sed -n 's/^DECODE_POLICY_HASH=//p' "$DIR/miner.env") (allowlisted on chain)"
   "$DIR/compose.sh" config --quiet || die "the Compose configuration is invalid"
   if [ "$PROFILE_ENABLED" = 1 ]; then
-    "$DIR/compose.sh" config --format json | jq -e '.services.worker.environment |
-      .SESSION_OFFER_MIN_ESCROW_FLOP == "10" and .SESSION_OFFER_MAX_FEE_MULTIPLIER == "100" and
-      .SESSION_DA_TIMEOUT_MS == "300000"' >/dev/null || die "worker profile mismatch"
-    echo "POSTHUMAN profile: 10 test FLOP floor, 100x fee ceiling, 300s DA. Check gate floor and fee budget."
+    local mv; mv="$(mode_values "$PRICE_MODE")"; set -- $mv; [ "$2" = - ] && set -- "$1" "" "$3"
+    "$DIR/compose.sh" config --format json | jq -e --arg e "$1" --arg b "$2" --arg s "$3" '.services.worker.environment |
+      .SESSION_OFFER_MIN_ESCROW_FLOP == $e and (.SESSION_OFFER_BASE_MINER_FEES_FLOP // "") == $b and
+      .MINER_MAX_CONCURRENT_SESSIONS == $s and .SESSION_OFFER_MAX_FEE_MULTIPLIER == "100" and
+      .SESSION_DA_TIMEOUT_MS == "600000"' >/dev/null || die "worker profile mismatch"
+    echo "POSTHUMAN profile, price mode $PRICE_MODE: min escrow $1 test FLOP, $3 slots, 100x fee ceiling, 600 s DA."
+    echo "  Run the escrow gate in the same mode (flop/escrow-gate README, Price modes); switch with miner-mode.sh."
   fi
   echo "ok  $DIR/compose.sh ($files)"
 
