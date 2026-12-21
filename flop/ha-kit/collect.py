@@ -385,7 +385,12 @@ def main():
         worker_healthy = True
     else:
         worker_healthy = None
-    active = False if (serving is False or worker_healthy is False) else (True if serving and worker_healthy else None)
+    # "active" = serving now with a usable worker. A stuck fence on one signer lane is reported on its own
+    # (worker.fenced, problem "signer fenced") and does not by itself stop serving: on 21 Dec 2026 a miner kept
+    # settling at the normal rate for an hour with one lane fenced.
+    usable = (False if (wk["running"] is False or fence["worker_api_ok"] is False or calib == "renewal_pending")
+              else True if (wk["running"] and fence["worker_api_ok"]) else None)
+    active = False if (serving is False or usable is False) else (True if serving and usable else None)
     problems = []
     if wk["running"] is False: problems.append("worker stopped")
     elif fence["worker_api_ok"] is False: problems.append("worker API not answering")

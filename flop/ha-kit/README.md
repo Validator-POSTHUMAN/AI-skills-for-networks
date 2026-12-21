@@ -87,7 +87,7 @@ The package was checked with `python -m homeassistant --script check_config` on 
 | `gate.admissions_paused` | the drain file `sessions.json.drain` in `--gate-state` exists and is younger than 2 h (`FLOP_GATE_DRAIN_MAX_AGE_S`, like the gate); `false` without a gate |
 | `rpc.*` | the node at `--rpc-url`: `system_health` and `chain_getHeader`. `healthy` means synced, has peers, and finality is less than 30 blocks behind |
 | `mining.serving` | at least one acked turn (`[session] ack turn=`) in the last 30 min |
-| `mining.active` | `serving` and `worker.healthy`; `null` if either is unknown (for example a log read failed), so an alert on `false` never fires on missing data |
+| `mining.active` | `serving`, and the worker is running, its API answers and calibration is not pending; `null` if any of these is unknown (for example a log read failed), so an alert on `false` never fires on missing data. A stuck signer fence is reported separately (`worker.fenced`, problem `signer fenced`, its own alert): it can hold one signer lane while the miner keeps serving and settling |
 | `mining.sessions_1h`, `acks_1h`, `timeouts_1h` | worker log for the last 1 h: opens, acks, `inference deadline exceeded` |
 | `mining.jobs_24h`, `settle_failed_24h`, `acks_24h` | completed and failed settles (`retirement.settle` phase) and acks over 24 h. They are `null` until the Docker log (3×50 MB) reaches back 24 h; `log_from` shows where the log starts |
 | `mining.last_job_at` | time of the last **acked turn**, not of the last settle |
