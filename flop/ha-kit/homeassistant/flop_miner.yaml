@@ -1,0 +1,200 @@
+# FLOP miner for Home Assistant (POSTHUMAN ha-kit 1.0). A package: put this file in config/packages/ and enable
+#   homeassistant:
+#     packages: !include_dir_named packages
+# in configuration.yaml, then check the configuration and restart HA.
+# It reads the status served by the ha-kit collector. If HA runs on another machine, replace the resource URL
+# with the --publish address you chose, for example http://192.168.1.20:9100/status.
+# Read-only: nothing here controls the miner.
+
+rest:
+  - resource: http://flop-status:9100/status
+    scan_interval: 60
+    timeout: 10
+    sensor:
+      - name: FLOP miner balance
+        unique_id: flop_miner_balance
+        icon: mdi:wallet
+        unit_of_measurement: FLOP
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.balance is not none }}"
+        value_template: "{{ value_json.mining.balance | round(2) }}"
+      - name: FLOP miner free balance
+        unique_id: flop_miner_balance_free
+        icon: mdi:wallet-outline
+        unit_of_measurement: FLOP
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.balance_free is not none }}"
+        value_template: "{{ value_json.mining.balance_free | round(2) }}"
+      - name: FLOP miner balance change 24h
+        unique_id: flop_miner_balance_change_24h
+        icon: mdi:chart-line
+        unit_of_measurement: FLOP
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.balance_change_24h is not none }}"
+        value_template: "{{ value_json.mining.balance_change_24h | round(2) }}"
+      - name: FLOP miner sessions 1h
+        unique_id: flop_miner_sessions_1h
+        icon: mdi:swap-horizontal
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.sessions_1h is not none }}"
+        value_template: "{{ value_json.mining.sessions_1h }}"
+      - name: FLOP miner acked turns 1h
+        unique_id: flop_miner_acks_1h
+        icon: mdi:check-all
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.acks_1h is not none }}"
+        value_template: "{{ value_json.mining.acks_1h }}"
+      - name: FLOP miner settles 24h
+        unique_id: flop_miner_settles_24h
+        icon: mdi:handshake
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.jobs_24h is not none }}"
+        value_template: "{{ value_json.mining.jobs_24h }}"
+      - name: FLOP miner errors 1h
+        unique_id: flop_miner_errors_1h
+        icon: mdi:alert-circle-outline
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.errors_1h is not none }}"
+        value_template: "{{ value_json.errors_1h }}"
+        json_attributes_path: "$"
+        json_attributes:
+          - error_classes_1h
+          - last_error
+      - name: FLOP miner problems
+        unique_id: flop_miner_problems
+        icon: mdi:clipboard-alert-outline
+        availability: "{{ value_json is defined and not value_json.stale }}"
+        value_template: "{{ value_json.problems | join(', ') if value_json.problems else 'none' }}"
+      - name: FLOP miner calibration
+        unique_id: flop_miner_calibration
+        icon: mdi:speedometer
+        availability: "{{ value_json is defined and not value_json.stale and value_json.worker.calibration is not none }}"
+        value_template: "{{ value_json.worker.calibration }}"
+      - name: FLOP node height
+        unique_id: flop_node_height
+        icon: mdi:cube-outline
+        availability: "{{ value_json is defined and not value_json.stale and value_json.rpc.height is not none }}"
+        value_template: "{{ value_json.rpc.height }}"
+      - name: FLOP node peers
+        unique_id: flop_node_peers
+        icon: mdi:lan-connect
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.rpc.peers is not none }}"
+        value_template: "{{ value_json.rpc.peers }}"
+      - name: FLOP miner GPU temperature
+        unique_id: flop_miner_gpu_temp
+        device_class: temperature
+        unit_of_measurement: "°C"
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.gpu and value_json.gpu[0].temp_c is not none }}"
+        value_template: "{{ value_json.gpu[0].temp_c }}"
+      - name: FLOP miner GPU power
+        unique_id: flop_miner_gpu_power
+        device_class: power
+        unit_of_measurement: W
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.gpu and value_json.gpu[0].power_w is not none }}"
+        value_template: "{{ value_json.gpu[0].power_w }}"
+      - name: FLOP miner GPU load
+        unique_id: flop_miner_gpu_util
+        icon: mdi:expansion-card
+        unit_of_measurement: "%"
+        state_class: measurement
+        availability: "{{ value_json is defined and not value_json.stale and value_json.gpu and value_json.gpu[0].util_pct is not none }}"
+        value_template: "{{ value_json.gpu[0].util_pct }}"
+    binary_sensor:
+      - name: FLOP miner active
+        unique_id: flop_miner_active
+        device_class: running
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.active is not none }}"
+        value_template: "{{ value_json.mining.active }}"
+      - name: FLOP miner serving
+        unique_id: flop_miner_serving
+        icon: mdi:server-network
+        availability: "{{ value_json is defined and not value_json.stale and value_json.mining.serving is not none }}"
+        value_template: "{{ value_json.mining.serving }}"
+      - name: FLOP worker problem
+        unique_id: flop_worker_problem
+        device_class: problem
+        # device_class problem: on = a problem (worker stopped, API silent, signer fenced, calibration pending).
+        availability: "{{ value_json is defined and not value_json.stale and value_json.worker.healthy is not none }}"
+        value_template: "{{ not value_json.worker.healthy }}"
+      - name: FLOP signer fenced
+        unique_id: flop_signer_fenced
+        device_class: problem
+        availability: "{{ value_json is defined and not value_json.stale and value_json.worker.fenced is not none }}"
+        value_template: "{{ value_json.worker.fenced }}"
+      - name: FLOP backend problem
+        unique_id: flop_backend_problem
+        device_class: problem
+        # on = backend stopped, or wedged according to a backend watchdog (needs --watchdog-state)
+        availability: "{{ value_json is defined and not value_json.stale and value_json.backend.healthy is not none }}"
+        value_template: "{{ not value_json.backend.healthy }}"
+      - name: FLOP node healthy
+        unique_id: flop_node_healthy
+        device_class: connectivity
+        availability: "{{ value_json is defined and not value_json.stale }}"
+        value_template: "{{ value_json.rpc.healthy }}"
+      - name: FLOP miner maintenance
+        unique_id: flop_miner_maintenance
+        icon: mdi:wrench-clock
+        availability: "{{ value_json is defined and not value_json.stale }}"
+        value_template: "{{ value_json.gate.admissions_paused }}"
+
+automation:
+  - id: flop_miner_not_serving
+    alias: FLOP miner is not serving
+    description: >-
+      No acked turn for about 45 minutes (30 min without a turn, then 15 min more), outside maintenance, for example
+      after a power cut. On a quiet network a healthy idle miner also triggers it.
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.flop_miner_active
+        to: "off"
+        for: "00:15:00"
+      - trigger: state
+        entity_id: binary_sensor.flop_miner_maintenance
+        to: "off"
+        for: "00:15:00"
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.flop_miner_maintenance
+        state: "off"
+      - condition: state
+        entity_id: binary_sensor.flop_miner_active
+        state: "off"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: flop_miner_not_serving
+          title: FLOP miner is not serving
+          message: "Problems: {{ states('sensor.flop_miner_problems') }}"
+  - id: flop_miner_status_unavailable
+    alias: FLOP miner status unavailable
+    description: No fresh status for 10 minutes. The miner host or the collector is down.
+    triggers:
+      - trigger: state
+        entity_id: sensor.flop_miner_problems
+        to: unavailable
+        for: "00:10:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: flop_miner_status_unavailable
+          title: FLOP miner status unavailable
+          message: The miner host, its collector or the network is down.
+  - id: flop_signer_fenced
+    alias: FLOP signer fenced
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.flop_signer_fenced
+        to: "on"
+        for: "00:10:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: flop_signer_fenced
+          title: FLOP signer fenced
+          message: >-
+            The worker's signer has held the same fence for 10 minutes. Read the worker's signer-fence state
+            (GET /internal/signer-fence) and follow FLOP's signer recovery documentation before you restart or sign anything.
