@@ -71,6 +71,49 @@ unavailable, not zero, when the status is stale or a value is unknown.
 
 The package was checked with `python -m homeassistant --script check_config` on HA 2026.12.
 
+## POSTHUMAN validators and the FLOP validator (Hub summary)
+
+A second, independent package: [`homeassistant/posthuman_hub.yaml`](homeassistant/posthuman_hub.yaml). It needs no
+collector and nothing on the miner host. It reads the public POSTHUMAN Hub summary
+`GET https://hub.posthuman.digital/api/ha/v1/summary` (no token, CORS `*`, operation `getHaSummary` in
+[openapi.json](https://hub.posthuman.digital/openapi.json)) once every 300 s; one request feeds every entity.
+**Read-only:** there are no rewards, income, miner data or controls in the summary, and the package adds none.
+
+Install it like the miner package: copy it to `config/packages/`, check the configuration, restart HA.
+
+You get:
+- totals: networks ok, in attention, without data, tracked validators, jailed validators;
+- `sensor.posthuman_problems`: a short state plus a `networks` attribute with `networkId: state` for every network that
+  is not `ok` (not tracked networks are skipped);
+- `sensor.posthuman_serious_issues` and `sensor.posthuman_warnings`: comma lists used by the automations;
+- the FLOP validator: state, total stake (FLOP), blacklisted;
+- for each tracked network: `sensor.posthuman_<network>_state` and `sensor.posthuman_<network>_stake` (whole tokens,
+  the unit is the network denom);
+- `binary_sensor.posthuman_hub_source_stale`.
+
+The Hub state `unavailable` (the Hub could not read a network's source) is shown as `no_data`, so it is not confused
+with an entity that HA cannot read. When the Hub cannot be reached, every entity becomes unavailable, never 0. The
+full answer (about 30 KB) is kept only in `sensor.posthuman_hub_summary`, which the package excludes from the recorder.
+
+Automations create persistent notifications:
+- **serious**, at once: `jailed`, `tombstoned`, `inactive`, `not_in_validator_set`, a network in `attention` for
+  another reason, the FLOP validator not `ok` or blacklisted. A new problem notifies once (remembered in
+  `input_text.posthuman_alerted`, so a short Hub outage does not repeat it); the notification goes away when all are resolved;
+- **warning**: `missing_blocks` or `uptime_unavailable` alone;
+- a network without data for 2 h; Hub sources stale for 30 min; the Hub unreachable for 30 min.
+
+Add your notifier (Telegram, mobile app) next to `persistent_notification.create` if you want messages on the phone.
+
+The list of networks comes from the summary at build time. When the Hub starts tracking another network, regenerate:
+
+```sh
+curl -fsSL https://hub.posthuman.digital/api/ha/v1/summary -o summary.json
+python3 posthuman_hub_gen.py summary.json homeassistant/posthuman_hub.yaml
+```
+
+Entity IDs follow the network names, so keep existing ones when you regenerate. Checked with `check_config` and run on
+HA 2026.12.2 (Docker) for 27 networks.
+
 ## Fields and sources
 
 `null` means "unknown". The collector never guesses.
