@@ -1,0 +1,1 @@
+globalThis.__flopDead=(()=>{const seen=new Set;return(r,b)=>{if(seen.has(r.txHash))return;seen.add(r.txHash);if(seen.size>4096)seen.clear();console.warn(`[nonce] signer fence ${r.txHash} (nonce ${r.nonce}) expired at block ${r.death} <= finalized ${b}; reusing its dead nonce while the fence is kept (port of 0.1.898)`)}})();

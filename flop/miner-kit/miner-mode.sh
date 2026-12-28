@@ -180,6 +180,8 @@ fi
 OVR=$(echo $FILES | awk '{print $NF}'); [ -f "$OVR" ] || { echo "override $DIR/$OVR not found"; exit 2; }
 case "$(basename "$OVR")" in docker-compose.miner.yml|docker-compose.backend.yml|docker-compose.tls.yml)
   echo "the last compose file is $OVR, a FLOP pack file; list your own override (e.g. docker-compose.local.yml) last"; exit 2 ;; esac
+[ "$(basename "$OVR")" != docker-compose.worker-patch.yml ] || { echo "the last compose file is the worker patch file; list your own override after it"; exit 2; }
+exec 9>"$DIR/.miner-maintenance.lock"; flock -n 9 || { echo "another miner-mode.sh or worker-patch apply.sh run is active"; exit 2; }
 W=$("${C[@]}" ps -q worker); [ -n "$W" ] || { echo "the worker is not running"; exit 2; }
 GI=$("${C[@]}" ps -a -q gpu-inventory 2>/dev/null || true)
 gi_state(){ if [ -n "$GI" ]; then docker inspect "$GI" --format '{{.State.FinishedAt}}'; else echo none; fi; }
@@ -242,6 +244,12 @@ for k in $WKEYS; do
   [ "$got" = "${V[$k]}" ] || { log "compose would give the worker $k='$got', want '${V[$k]}' (is $OVR the last file?)"; exit 1; }
 done
 [ "$(hashes)" = "$H0" ] || { log "a service other than the worker would change; stopping"; exit 1; }
+# a worker patch (flop/worker-patch) mounts its bundle over the stock one: never drop it by a short file list
+PM=$(docker inspect "$W" --format '{{range .Mounts}}{{if eq .Destination "/repo/sdk/miner-worker/miner-worker.mjs"}}{{.Source}}{{end}}{{end}}')
+if [ -n "$PM" ]; then
+  got=$(printf '%s' "$CFG" | python3 -I -c 'import sys,json; w=json.load(sys.stdin)["services"]["worker"]; print(" ".join(v.get("source","") for v in (w.get("volumes") or []) if v.get("target")=="/repo/sdk/miner-worker/miner-worker.mjs"))')
+  [ "$got" = "$PM" ] || { log "the worker runs a patched bundle ($PM) that these compose files would drop; add docker-compose.worker-patch.yml to --files (before your override)"; exit 1; }
+fi
 log "compose config OK, only the worker changes"
 
 quiet_window || exit 1

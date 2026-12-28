@@ -43,6 +43,8 @@ Check support in your worker build, especially custom forks.
   It writes the four worker keys only into `services.worker.environment` of your override (the last compose file; the FLOP pack files stay untouched) and stops if any other service would change, so gpu-inventory never runs again. It needs the escrow gate with price-file support for every mode, and refuses aggressive and cautious without a gate. It waits for a quiet moment (90 s without session activity and an unfenced signer; after 10 min it turns on the gate's drain switch), recreates only the worker, and restores the override and the gate file if anything fails before that. Raising prices moves the gate `SESSION_OFFER_MAX_DURATION_SECONDS` + 5 min after the worker (systemd timer), so channels opened on cheap offers already signed are not refused; a later run cancels a pending timer. A new slot count costs one capacity-rate transaction. The mode floors assume the gate's `GATE_MARGIN` 1.25, its default.
 - A longer DA timeout can hold a slot longer. It does not extend the channel deadline or resolve HTTP 429.
 
+- **Worker patch.** On a congested Testnet, see the [worker patch](../worker-patch/README.md) (worker 0.1.865 only). It adds `docker-compose.worker-patch.yml` to `compose.sh` before your override; `miner-mode.sh` keeps it and refuses a `--files` list that would drop it.
+
 **Existing miners.** Image upgrades preserve custom settings. Do not rerun the new-host installer on a working miner. Preview the exact override without root access or host changes:
 
 ```sh
