@@ -11,12 +11,30 @@ The patch never signs anything outside the worker's own signer lane. It changes 
 | nonce (`hook-dead.js`) | A fenced attempt whose transaction already expired keeps its nonce reserved. Every later transaction gets a higher nonce, cannot be included and expires too. | The allocator reuses the nonce of a fenced attempt whose mortal era ended at or before the finalized block. Ported from the v0.1.898 allocator. The fence itself stays until it is reconciled. | always on |
 | era (`hook-era.js`) | Transactions are signed with a fixed mortal period of 64 blocks. The pool prefers transactions that expire soonest, so they wait until the end of the period. Long finality lag kills them outright, and the node answers `1010: bad signature`. | Period = smallest power of two ≥ (best − era birth + 12), from 16 to 256. It falls back to 64 on error. The calibration cap keeps its 64. | always on |
 | batches (`hook-regbatch.js`) | Every session turn is one `registerSessionEvidence` transaction, so busy miners have dozens queued. | Registrations wait up to 1.5 s and go out as one `utility.forceBatch` of up to 24, with one batch in flight. Activations of a channel register concurrently and the transcript waits for them. Each item is checked against finalized storage, and missing items are retried. After 3 unconfirmed batches in a row it sends singly for 30 min. | `--batch on` |
-| tip (`hook-tip.js`) | The worker signs with tip 0. | Each lane transaction gets the useful maximum tip (tips above it buy no priority) +2%, with a per-transaction cap and an hourly budget. | `--tip on`, 10 FLOP/h, 0.5 FLOP/tx |
+| tip (`hook-tip.js`) | The worker signs with tip 0. | Each lane transaction bids the current market price: the median tip on `registerSessionEvidence` transactions in the last 8 blocks, scaled to the size of the transaction, with a maximum price, a per-transaction cap and an hourly budget. See [Tips](#tips-since-runtime-1014062). | `--tip on`, up to 0.5 FLOP per registration, 12 FLOP/tx, 60 FLOP/h |
 | leaders offer (`hook-turns.js` + `hook-fees.js`) | v0.1.865 caps `maxTurns` so that 85% of the escrow covers every fee. | Optionally signs offers with `SESSION_OFFER_MAX_TURNS` at `SESSION_OFFER_MIN_ESCROW_FLOP` and pays the fees above the escrow from the miner balance. Falls back to stock offers when the fees actually paid in the last hour exceed a budget, or the balance is low. | `--turns stock` (off) |
 
 The leaders offer spends real balance: on our miner, about 50–300 FLOP of fees per hour at 1024 turns for 1 FLOP. Turn it on only with the [escrow gate](../escrow-gate/README.md) and a fee budget you accept. It also needs `SESSION_OFFER_MIN_ESCROW_FLOP` and `SESSION_OFFER_MAX_TURNS` in your worker environment.
 
+## Tips since runtime 1014062
+
+Until 31 Dec 2026 the pool priority of a tip reached its ceiling at about 0.055 FLOP per registration, so a higher tip bought nothing. The first version of this patch paid exactly that. Runtime `1014062` changed the scale: priority is now proportional to the tip, and block space is an auction. The old formula drops to about 0.038 FLOP, and almost nothing gets included. **If you installed an earlier version, reinstall.**
+
+What we measured on 31 Dec 2026:
+- **Old formula:** our miner got no transaction into a block for 33 minutes. With about 0.15 FLOP per registration, the next 20 batches all landed.
+- **A fixed tip goes stale.** The lowest included tip rose from 0.054 to about 0.18 FLOP within 35 minutes, and batches at 0.15 started to fail again.
+- **Median of the last 8 blocks:** replayed over 2,100 blocks (about 75 minutes), this price would have reached the included range every time, at 0.18 FLOP on average. A fixed 0.15 dropped to 90% in the last third. This is a replay, not a live result, and it covers one short period.
+
+Limits and fallbacks:
+- **Lookups get 4 seconds in total.** After that the patch uses the last price it read (up to 60 s old), then 0.2 FLOP per registration (`FLOP_TX_TIP_FALLBACK_FLOP`). `FLOP_TX_TIP_PERCENTILE` (default 50) sets the percentile. Both are environment variables for your own override file, not `apply.sh` options.
+- **`--tip-max`** limits the price of one ordinary registration. A larger transaction pays in proportion to its size, up to `--tip-cap`.
+- **`--tip-cap`** should be at least `--tip-max` × `--batch-max`, otherwise full batches bid under the market when the price is high.
+- **`--tip-hourly`** counts every signed attempt, although only included transactions pay. Once it is spent, every transaction, settlements included, is signed with tip 0, which currently means no inclusion. Raise it if you see `hourly limit reached`.
+- **The hourly count is kept in memory.** A worker restart, including a rerun of `install`, starts it from zero, so up to twice the budget can be spent in an hour with one restart.
+
 ## Result on one Testnet miner
+
+These figures predate runtime 1014062 and the market price.
 
 RTX 4090, Qwen3-4B, 28 Dec 2026, with the leaders offer on. These figures are from this one miner, not a guarantee.
 
@@ -42,7 +60,7 @@ Get the kit at a pinned commit and read the scripts:
 git clone https://github.com/Validator-POSTHUMAN/AI-skills-for-networks.git && cd AI-skills-for-networks
 git checkout <commit>          # the commit you reviewed
 cd flop/worker-patch
-node test/t-patch.mjs          # offline tests, no chain, no keys
+node test/t-patch.mjs && node test/t-tip.mjs   # offline tests, no chain, no keys
 ```
 
 Run it in a root shell that survives a dropped SSH connection (`tmux`, or `sudo systemd-run --unit=flop-worker-patch --collect bash /path/to/flop/worker-patch/apply.sh install …` with the absolute path and read the log under `<dir>/worker-patch/`):
@@ -51,7 +69,7 @@ Run it in a root shell that survives a dropped SSH connection (`tmux`, or `sudo 
 sudo bash apply.sh install                      # miner kit in /opt/flop-miner
 sudo bash apply.sh install --dir /opt/my-miner --project my-miner \
   --files "docker-compose.miner.yml docker-compose.backend.yml docker-compose.local.yml"   # other installs
-sudo bash apply.sh install --gate-state /path/to/escrow-gate/state --tip-hourly 40          # with the escrow gate
+sudo bash apply.sh install --gate-state /path/to/escrow-gate/state --tip-hourly 100         # with the escrow gate
 bash apply.sh status                            # what runs now (root for kit installs: compose.sh is root-only)
 ```
 
@@ -77,7 +95,7 @@ To change a setting, rerun `install` with the new options. A run with unchanged 
 - `[regbatch] … not confirmed after`;
 - `[nonce] … reusing its dead nonce`;
 - `[era] mortal era N`;
-- `[tip] … last hour`;
+- `[tip] … (market, … per registration; last hour …)`, and `hourly limit reached`;
 - signer fences.
 
 ## Fence watcher
@@ -126,3 +144,4 @@ With more than one worker on the host, pass `--container NAME`. The log goes to 
 - `fence-watch.sh`: signer-fence reconcile watcher. Exit codes: 0 clear or all reconciled, 1 error, 2 fenced without a hash, 3 all refused, 4 some refused.
 - `test/t-apply-mock.sh`: runs `apply.sh` against a stub worker on the same image (no chain, no keys).
 - `test/t-patch.mjs`: 27 offline tests covering batching, ordering, retry and recovery decisions, the era table and the nonce allocator, using the exact edit text from `build.sh`.
+- `test/t-tip.mjs`: 20 offline tests of the tip price, scaling, limits and fallbacks.
