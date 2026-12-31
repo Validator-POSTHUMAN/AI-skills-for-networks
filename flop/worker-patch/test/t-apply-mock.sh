@@ -56,11 +56,11 @@ docker image inspect "$IMG" >/dev/null 2>&1 || docker pull -q "$IMG" >/dev/null
 "$M/compose.sh" up -d >/dev/null 2>&1; sleep 2
 docker logs "$(wk)" 2>&1 | grep -q 'stub: stock bundle' || fail "stub did not start"
 
-run install --dir "$M" --tip-hourly 40 || fail "install"
+run install --dir "$M" --tip-hourly 41 --tip-max 0.4 --tip-cap 11 || fail "install"
 [ "$(files)" = "docker-compose.miner.yml docker-compose.backend.yml docker-compose.worker-patch.yml docker-compose.local.yml " ] || fail "compose.sh list: $(files)"
-docker logs "$(wk)" 2>&1 | grep -q '\[regbatch\] enabled' && [ "$(env_of FLOP_TX_TIP_HOURLY_MAX_FLOP)" = 40 ] && [ "$(env_of LOCAL_OVERRIDE)" = 1 ] || fail "patched worker"
+docker logs "$(wk)" 2>&1 | grep -q '\[regbatch\] enabled' && [ "$(env_of FLOP_TX_TIP_HOURLY_MAX_FLOP) $(env_of FLOP_TX_TIP_UNIT_MAX_FLOP) $(env_of FLOP_TX_TIP_CAP_FLOP)" = "41 0.4 11" ] && [ "$(env_of LOCAL_OVERRIDE)" = 1 ] || fail "patched worker"
 ok "install: patch mounted before the override, hooks loaded, override env kept"
-run install --dir "$M" --tip-hourly 40 && grep -q 'Nothing to do' "$M/run.log" || fail "idempotent"
+run install --dir "$M" --tip-hourly 41 --tip-max 0.4 --tip-cap 11 && grep -q 'Nothing to do' "$M/run.log" || fail "idempotent"
 ok "same settings again: nothing to do"
 BOOT_S=15 run install --dir "$M" --tip-hourly 40 --batch-max 5 && fail "broken reconfigure passed"
 grep -q 'worker recreated as before' "$M/run.log" && [ "$(env_of FLOP_REG_BATCH_MAX)" = 24 ] && grep -q '"24"' "$M/docker-compose.worker-patch.yml" || fail "reconfigure restore"

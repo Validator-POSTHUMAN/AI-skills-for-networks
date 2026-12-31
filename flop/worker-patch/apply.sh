@@ -14,8 +14,10 @@
 #   --batch on|off           session evidence registrations as utility.forceBatch (default on)
 #   --batch-max N            items per batch, 2..64 (default 24)
 #   --tip on|off             tip on every tx of the signer lane (default on)
-#   --tip-hourly F           tip budget per hour in FLOP (default 10)
-#   --tip-cap F              tip cap per tx in FLOP (default 0.5)
+#                            price = median tip on registrations in the last 8 blocks, scaled to the size of the tx
+#   --tip-max F              highest price per registration in FLOP (default 0.5)
+#   --tip-hourly F           tip budget per hour in FLOP (default 60); starts from zero when the worker restarts
+#   --tip-cap F              tip cap per tx in FLOP, batches included (default 12 = 24 items at the highest price)
 #   --turns stock|leaders    leaders = offers with SESSION_OFFER_MAX_TURNS at SESSION_OFFER_MIN_ESCROW_FLOP, the miner
 #                            pays the fees above the escrow (default stock; read README "Leaders offer" first)
 #   --turns-fee-max F        leaders only: stock offers while the miner paid more than F FLOP fees in the last hour (100)
@@ -30,7 +32,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMG='ghcr.io/flop-labs/flop-core/miner-worker:v0.1.865@sha256:6b0cacff793ea5d20e68031abad2313da648715be8e122477375004a5d81891c'
 VERSION=0.1.865
-PATCH_SHA=ed1c600c9194b3e95f820a174cd3ee11580f84a2c42083e9b200b8eabdeba2c5
+PATCH_SHA=add80f9345771b7bc70570ec7d51a2cb07e097c56e30adb4950f6b877caaf537
 NAME=miner-worker-0865-posthuman-${PATCH_SHA:0:12}.mjs   # sha in the name: an older bundle stays for rollback
 TARGET=/repo/sdk/miner-worker/miner-worker.mjs
 PFILE=docker-compose.worker-patch.yml
@@ -38,7 +40,7 @@ BOOT_S=${BOOT_S:-600}
 
 ACTION=${1:-}; [ $# -gt 0 ] && shift
 DIR=/opt/flop-miner; PROJECT=""; FILES=""; ENVF=miner.env; GSTATE=""; FORCE=0
-BATCH=on; BATCH_MAX=24; TIP=on; TIP_HOURLY=10; TIP_CAP=0.5; TURNS=stock; TURNS_FEE_MAX=100; TURNS_MIN_FREE=30000
+BATCH=on; BATCH_MAX=24; TIP=on; TIP_MAX=0.5; TIP_HOURLY=60; TIP_CAP=12; TURNS=stock; TURNS_FEE_MAX=100; TURNS_MIN_FREE=30000
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR=${2:-}; shift 2 ;;
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
     --batch) BATCH=${2:-}; shift 2 ;;
     --batch-max) BATCH_MAX=${2:-}; shift 2 ;;
     --tip) TIP=${2:-}; shift 2 ;;
+    --tip-max) TIP_MAX=${2:-}; shift 2 ;;
     --tip-hourly) TIP_HOURLY=${2:-}; shift 2 ;;
     --tip-cap) TIP_CAP=${2:-}; shift 2 ;;
     --turns) TURNS=${2:-}; shift 2 ;;
@@ -64,7 +67,10 @@ case "$BATCH" in on|off) ;; *) echo "--batch on|off"; exit 2 ;; esac
 case "$TIP" in on|off) ;; *) echo "--tip on|off"; exit 2 ;; esac
 case "$TURNS" in stock|leaders) ;; *) echo "--turns stock|leaders"; exit 2 ;; esac
 [[ "$BATCH_MAX" =~ ^[0-9]+$ ]] && [ "$BATCH_MAX" -ge 2 ] && [ "$BATCH_MAX" -le 64 ] || { echo "--batch-max 2..64"; exit 2; }
-for v in "$TIP_HOURLY" "$TIP_CAP" "$TURNS_FEE_MAX" "$TURNS_MIN_FREE"; do num "$v" || { echo "numbers only: $v"; exit 2; }; done
+for v in "$TIP_MAX" "$TIP_HOURLY" "$TIP_CAP" "$TURNS_FEE_MAX" "$TURNS_MIN_FREE"; do num "$v" || { echo "numbers only: $v"; exit 2; }; done
+if [ "$ACTION $TIP" = "install on" ]; then awk -v c="$TIP_CAP" -v h="$TIP_HOURLY" -v m="$TIP_MAX" -v b="$BATCH_MAX" 'BEGIN{
+  if(c>h) print "note: --tip-cap is above --tip-hourly: a transaction that needs more than the hourly budget is signed with tip 0"
+  if(c<m*b) print "note: --tip-cap is below --tip-max x --batch-max: full batches bid under the market when the price is high"}'; fi
 [[ "$BOOT_S" =~ ^[0-9]+$ ]] || { echo "BOOT_S: seconds"; exit 2; }
 DIR=$(realpath -e "$DIR" 2>/dev/null) || { echo "--dir does not exist"; exit 2; }
 if [ -n "$GSTATE" ]; then { [ -d "$GSTATE" ] && [ ! -L "$GSTATE" ]; } || { echo "--gate-state is not a directory"; exit 2; }; GSTATE=$(realpath -e "$GSTATE"); fi
@@ -112,7 +118,7 @@ if [ "$ACTION" = status ]; then
   m=$(mount_src "$W"); log "worker $(api "$W" info); signer $(api "$W" fence)"
   if [ -n "$m" ]; then
     log "patched bundle: $m; sha256 $(docker exec "$W" sha256sum "$TARGET" 2>/dev/null | awk '{print $1}') (this kit: $PATCH_SHA)"
-    for k in FLOP_REG_BATCH FLOP_REG_BATCH_MAX FLOP_TX_TIP_MODE FLOP_TX_TIP_HOURLY_MAX_FLOP FLOP_TX_TIP_CAP_FLOP FLOP_TURNS_MODE; do
+    for k in FLOP_REG_BATCH FLOP_REG_BATCH_MAX FLOP_TX_TIP_MODE FLOP_TX_TIP_UNIT_MAX_FLOP FLOP_TX_TIP_HOURLY_MAX_FLOP FLOP_TX_TIP_CAP_FLOP FLOP_TURNS_MODE; do
       echo "  $k=$(wenv "$W" $k)"; done
   else log "stock bundle (no patch mount)"; fi
   exit 0
@@ -158,7 +164,7 @@ else
   same=1
   [ "$(mount_src "$W")" = "$DIR/worker-patch/$NAME false" ] || same=0
   [ "$same" = 0 ] || [ "$(docker exec "$W" sha256sum "$TARGET" 2>/dev/null | awk '{print $1}')" = "$PATCH_SHA" ] || same=0
-  for kv in FLOP_REG_BATCH=$BATCH FLOP_REG_BATCH_MAX=$BATCH_MAX FLOP_TX_TIP_MODE=$TIP FLOP_TX_TIP_HOURLY_MAX_FLOP=$TIP_HOURLY \
+  for kv in FLOP_REG_BATCH=$BATCH FLOP_REG_BATCH_MAX=$BATCH_MAX FLOP_TX_TIP_MODE=$TIP FLOP_TX_TIP_UNIT_MAX_FLOP=$TIP_MAX FLOP_TX_TIP_HOURLY_MAX_FLOP=$TIP_HOURLY \
             FLOP_TX_TIP_CAP_FLOP=$TIP_CAP FLOP_TURNS_MODE=$TURNS FLOP_TURNS_HOURLY_FEE_MAX_FLOP=$TURNS_FEE_MAX FLOP_TURNS_MIN_FREE_FLOP=$TURNS_MIN_FREE; do
     [ "$same" = 0 ] || [ "$(wenv "$W" "${kv%%=*}")" = "${kv#*=}" ] || same=0; done
   [ "$same" = 0 ] || { log "the worker already runs this patch with these settings. Nothing to do"; exit 0; }
@@ -179,6 +185,7 @@ services:
       FLOP_REG_BATCH: "$BATCH"
       FLOP_REG_BATCH_MAX: "$BATCH_MAX"
       FLOP_TX_TIP_MODE: "$TIP"
+      FLOP_TX_TIP_UNIT_MAX_FLOP: "$TIP_MAX"
       FLOP_TX_TIP_HOURLY_MAX_FLOP: "$TIP_HOURLY"
       FLOP_TX_TIP_CAP_FLOP: "$TIP_CAP"
       FLOP_TURNS_MODE: "$TURNS"
@@ -202,7 +209,7 @@ if action == "install":
 else:
     if m: bad.append("a bundle mount is still there")
 print("; ".join(bad) if bad else "ok"); sys.exit(1 if bad else 0)' "$ACTION" "$DIR/worker-patch/$NAME" "$TARGET" \
-  "{\"FLOP_REG_BATCH\":\"$BATCH\",\"FLOP_REG_BATCH_MAX\":\"$BATCH_MAX\",\"FLOP_TX_TIP_MODE\":\"$TIP\",\"FLOP_TX_TIP_HOURLY_MAX_FLOP\":\"$TIP_HOURLY\",\"FLOP_TX_TIP_CAP_FLOP\":\"$TIP_CAP\",\"FLOP_TURNS_MODE\":\"$TURNS\",\"FLOP_TURNS_HOURLY_FEE_MAX_FLOP\":\"$TURNS_FEE_MAX\",\"FLOP_TURNS_MIN_FREE_FLOP\":\"$TURNS_MIN_FREE\"}" \ | sed 's/^/[render] /'; return "${PIPESTATUS[0]}"; }
+  "{\"FLOP_REG_BATCH\":\"$BATCH\",\"FLOP_REG_BATCH_MAX\":\"$BATCH_MAX\",\"FLOP_TX_TIP_MODE\":\"$TIP\",\"FLOP_TX_TIP_UNIT_MAX_FLOP\":\"$TIP_MAX\",\"FLOP_TX_TIP_HOURLY_MAX_FLOP\":\"$TIP_HOURLY\",\"FLOP_TX_TIP_CAP_FLOP\":\"$TIP_CAP\",\"FLOP_TURNS_MODE\":\"$TURNS\",\"FLOP_TURNS_HOURLY_FEE_MAX_FLOP\":\"$TURNS_FEE_MAX\",\"FLOP_TURNS_MIN_FREE_FLOP\":\"$TURNS_MIN_FREE\"}" \ | sed 's/^/[render] /'; return "${PIPESTATUS[0]}"; }
 
 # ---- stage the files; restore them on any failure ---------------------------------------------------------------
 STAGED=0; RECREATING=0; DRAINED=0; DONE=0
